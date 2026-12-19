@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="theme-color" content="#0B0D12">
+    <title>AILimit - AI Assistant</title>
+    <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+    <div class="app-container">
+        <!-- Header -->
+        <header class="app-header">
+            <button class="header-btn menu-btn">≡</button>
+            <h1 class="app-title">AILimit</h1>
+            <div class="header-right">
+                <button class="header-btn memory-btn">🧠</button>
+                <button class="header-btn project-btn">🌐</button>
+            </div>
+        </header>
+
+        <!-- Chat Area -->
+        <main class="chat-container" id="chatContainer">
+            <div class="chat-welcome">
+                <h2>Добро пожаловать в AILimit</h2>
+                <p>Ваш мобильный AI-ассистент разработчика</p>
+            </div>
+        </main>
+
+        <!-- Input Area -->
+        <div class="input-container">
+            <div class="input-wrapper">
+                <textarea 
+                    id="messageInput" 
+                    placeholder="Введите ваш запрос..." 
+                    rows="1"
+                    maxlength="2000"
+                ></textarea>
+                <button id="sendButton" class="send-btn">➤</button>
+            </div>
+            
+            <!-- Control Panel -->
+            <div class="control-panel" id="controlPanel">
+                <button class="control-btn" data-action="clear">🗑️</button>
+                <button class="control-btn" data-action="branch">🌿</button>
+                <button class="control-btn" data-action="settings">⚙️</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Module Imports -->
+    <script type="module" src="db.js"></script>
+    <script type="module" src="net.js"></script>
+    <script type="module" src="github.js"></script>
+    <script type="module" src="ai.js"></script>
+    <script type="module" src="parser.js"></script>
+    <script type="module" src="chat-ui.js"></script>
+    <script type="module" src="sessions.js"></script>
+    <script type="module" src="modals.js"></script>
+    <script type="module" src="onboarding.js"></script>
+    <script type="module" src="app.js"></script>
+</body>
+</html>

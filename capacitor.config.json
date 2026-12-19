@@ -1,0 +1,17 @@
+{
+  "appId": "com.ailimit.app",
+  "appName": "AILimit",
+  "webDir": ".",
+  "server": {
+    "cleartext": true
+  },
+  "android": {
+    "allowMixedContent": true,
+    "webContentsDebuggingEnabled": true
+  },
+  "plugins": {
+    "Http": {
+      "enabled": true
+    }
+  }
+}

@@ -1,8 +1,8 @@
 /* =========================================================================
- * chat-ui.js — лента чата и управление вводом AILimit
+ * chat-ui.js — лента чата, полоса 4 тарифов, pre-flight, улучшение ТЗ
  * ========================================================================= */
 
-import { estimateTokens } from './ai.js';
+import { estimateTokens, normalizeTariff, tariffList } from './economy.js';
 import { parseAiResponse } from './parser.js';
 
 const $ = (id) => document.getElementById(id);
@@ -31,7 +31,7 @@ function toastDefault(message, kind) {
   if (!host) return;
   const toast = node('div', `toast${kind ? ` toast--${kind}` : ''}`, message);
   host.appendChild(toast);
-  setTimeout(() => toast.remove(), 3200);
+  setTimeout(() => toast.remove(), 3400);
 }
 
 function formatCount(value) {
@@ -157,7 +157,7 @@ function buildDiffCard(message, ctx) {
   if (!meta || typeof meta !== 'object') return null;
   const files = Array.isArray(meta.files) ? meta.files : [];
   const guard = meta.guard || null;
-  if (!files.length && !guard) return null;
+  if (!files.length && !guard && !meta.truncatedPath) return null;
 
   const status = meta.status || (meta.commit ? 'applied' : 'pending');
   const details = node('details', 'spoiler');
@@ -170,33 +170,40 @@ function buildDiffCard(message, ctx) {
   inner.style.padding = '8px';
 
   if (guard && (guard.level !== 'ok' || (guard.issues || []).length)) {
-    const badge = node('span', 'hint-chip', guard.message || `Diff Guard: ${guard.level}`);
-    badge.style.display = 'inline-block';
-    badge.style.marginBottom = '8px';
-    badge.style.whiteSpace = 'normal';
-    if (guard.level === 'block') badge.style.color = 'var(--danger)';
-    else if (guard.level === 'confirm') badge.style.color = 'var(--warn)';
+    const badge = node('div', 'diff-badge', guard.message || `Diff Guard: ${guard.level}`);
+    if (guard.level === 'block') badge.classList.add('diff-badge--block');
+    else if (guard.level === 'confirm') badge.classList.add('diff-badge--warn');
     inner.appendChild(badge);
   }
 
   if (files.length) {
     const list = node('div', 'list');
     files.slice(0, 40).forEach((file) => {
-      const added = Number(file.added ?? file.stats?.added ?? 0);
-      const removed = Number(file.removed ?? file.stats?.removed ?? 0);
-      const level = file.level || file.guard?.level || 'ok';
+      const added = Number(file.added ?? 0);
+      const removed = Number(file.removed ?? 0);
       const row = node('div', 'list-item');
       const main = node('div', 'list-item__main');
       main.appendChild(node('span', '', file.path || 'файл'));
-      main.appendChild(node('span', 'list-item__sub', `+${added} / −${removed} · ${level}`));
+      main.appendChild(node('span', 'list-item__sub', `+${added} / −${removed} · ${file.level || 'ok'}`));
       row.appendChild(main);
       list.appendChild(row);
     });
     inner.appendChild(list);
   }
 
+  if (meta.tailFix?.path) {
+    inner.appendChild(node('p', 'field__hint', `Хвост дописан: ${meta.tailFix.path}`));
+  } else if (meta.truncatedPath) {
+    const tailRow = node('div', 'msg__meta');
+    tailRow.appendChild(node('span', '', `Оборван: ${meta.truncatedPath}`));
+    tailRow.appendChild(button('ctrl-btn', 'Дописать оборванный файл', () => ctx.handlers.onFix?.({
+      action: 'continue',
+      message,
+    })));
+    inner.appendChild(tailRow);
+  }
+
   const actions = node('div', 'msg__meta');
-  actions.style.flexWrap = 'wrap';
   actions.style.marginTop = '8px';
 
   if (status === 'pending') {
@@ -210,7 +217,11 @@ function buildDiffCard(message, ctx) {
     if (meta.commit?.url) {
       actions.appendChild(button('ctrl-btn', 'Открыть коммит', () => ctx.handlers.onOpenLink?.(meta.commit.url)));
     }
-    actions.appendChild(button('ctrl-btn', 'Откатить коммит (Rollback)', () => ctx.handlers.onRollback?.(message)));
+    actions.appendChild(button('ctrl-btn', 'Откатить (Rollback)', () => ctx.handlers.onRollback?.(message)));
+    actions.appendChild(button('ctrl-btn', 'Разобрать сбой сборки', () => ctx.handlers.onDiagnose?.({
+      kind: 'build-failed',
+      message,
+    })));
   } else if (status === 'rejected') {
     actions.appendChild(node('span', '', 'Отклонено'));
     actions.appendChild(button('ctrl-btn', 'Повторить', () => ctx.handlers.onRepeat?.(message)));
@@ -220,6 +231,31 @@ function buildDiffCard(message, ctx) {
   body.appendChild(inner);
   details.appendChild(body);
   return details;
+}
+
+function buildDiagnosisCard(message, ctx) {
+  const diagnosis = message.meta?.diagnosis;
+  if (!diagnosis) return null;
+  const card = node('div', 'diagnosis');
+  card.appendChild(node('div', 'diagnosis__title', diagnosis.title || 'Разбор сбоя'));
+  const cause = node('p', 'diagnosis__cause', diagnosis.cause || 'Причина не определена.');
+  card.appendChild(cause);
+  const fixes = Array.isArray(diagnosis.fixes) ? diagnosis.fixes : [];
+  if (fixes.length) {
+    const row = node('div', 'diagnosis__fixes');
+    fixes.forEach((fix) => {
+      row.appendChild(button('ctrl-btn', fix.label || fix.id, () => ctx.handlers.onFix?.({ action: fix.id, message })));
+    });
+    card.appendChild(row);
+  }
+  const foot = node('div', 'msg__meta');
+  foot.appendChild(node('span', '', diagnosis.via === 'ai' ? 'Диагност: ИИ' : 'Диагност: локальный разбор'));
+  foot.appendChild(button('ctrl-btn', 'Разобрать заново', () => ctx.handlers.onDiagnose?.({
+    kind: message.meta?.context?.kind || 'empty-answer',
+    message,
+  })));
+  card.appendChild(foot);
+  return card;
 }
 
 function buildAssistantActions(message, ctx) {
@@ -249,24 +285,26 @@ function buildMessage(message, ctx) {
 
   const body = node('div', 'msg__body');
   const content = String(message.content || '');
+  const finishReason = message.meta?.finishReason || '';
 
   if (content && message.role === 'assistant') {
-    const parsed = parseAiResponse(content);
-    const structured = !parsed.plain && Boolean(parsed.summary || parsed.plan || parsed.files.length || parsed.architecture || parsed.devlog);
+    const parsed = parseAiResponse(content, { finishReason });
+    const structured = !parsed.plain
+      && Boolean(parsed.summary || parsed.plan || parsed.files.length || parsed.architecture || parsed.devlog);
     if (structured) {
       if (parsed.summary) appendText(body, parsed.summary);
       if (parsed.plan) appendCollapsible(body, 'План работ', parsed.plan);
       if (parsed.architecture) appendCollapsible(body, 'ARCHITECTURE.md', parsed.architecture);
       if (parsed.devlog) appendCollapsible(body, 'DEVLOG.md', parsed.devlog);
       parsed.files.forEach((file) => appendCode(body, {
-        label: file.path,
+        label: `${file.path}${file.truncated ? ' (оборван)' : ''}`,
         lang: file.language,
         value: file.content,
-        open: file.incomplete,
+        open: Boolean(file.truncated || file.incomplete),
       }));
       if (parsed.trailing) appendText(body, parsed.trailing);
       if (parsed.truncated) {
-        const hint = node('p', 'field__hint', 'Ответ оборван по лимиту токенов');
+        const hint = node('p', 'field__hint', 'Ответ оборван по лимиту токенов — закройте хвост кнопкой ниже');
         hint.style.color = 'var(--warn)';
         body.appendChild(hint);
       }
@@ -301,6 +339,9 @@ function buildMessage(message, ctx) {
     const card = buildDiffCard(message, ctx);
     if (card) wrap.appendChild(card);
     wrap.appendChild(buildAssistantActions(message, ctx));
+  } else if (message.role === 'system') {
+    const card = buildDiagnosisCard(message, ctx);
+    if (card) wrap.appendChild(card);
   }
   return wrap;
 }
@@ -314,7 +355,12 @@ export function mountChatUI(handlers = {}) {
     composer: $('composer'),
     input: $('prompt-input'),
     expand: $('btn-expand-input'),
-    modeSwitch: $('mode-switch'),
+    tariffStrip: $('tariff-strip'),
+    preflight: $('preflight-line'),
+    downgrade: $('btn-downgrade'),
+    budget: $('budget-line'),
+    improve: $('btn-improve'),
+    improveUndo: $('btn-improve-undo'),
     files: $('btn-files'),
     tokens: $('token-counter'),
     send: $('btn-send'),
@@ -328,11 +374,15 @@ export function mountChatUI(handlers = {}) {
   };
   if (!refs.feed || !refs.input) return null;
 
-  const state = { messages: [], limit: MAX_RENDERED, sessionId: '', busy: false, mode: 'economy' };
+  const state = {
+    messages: [], limit: MAX_RENDERED, sessionId: '', busy: false,
+    tariff: 'expert', improveBackup: '', lastPreflight: null,
+  };
   let stageTimer = null;
   let stageNode = null;
   let stageBody = null;
   let stageText = '';
+  let preflightTimer = null;
 
   const ctx = {
     handlers,
@@ -370,9 +420,7 @@ export function mountChatUI(handlers = {}) {
     visible.forEach((message) => {
       try {
         fragment.appendChild(buildMessage(message, ctx));
-      } catch (_) {
-        /* одно битое сообщение не ломает ленту */
-      }
+      } catch (_) { /* одно битое сообщение не ломает ленту */ }
     });
     refs.feed.appendChild(fragment);
 
@@ -384,7 +432,6 @@ export function mountChatUI(handlers = {}) {
   function appendMessage(message) {
     if (!message) return;
     state.messages = [...state.messages, message];
-    state.limit = Math.max(state.limit, MAX_RENDERED);
     render();
   }
 
@@ -405,7 +452,7 @@ export function mountChatUI(handlers = {}) {
 
   function autosize() {
     refs.input.style.height = 'auto';
-    const limit = Math.round(window.innerHeight * 0.38);
+    const limit = Math.round(window.innerHeight * 0.34);
     refs.input.style.height = `${Math.min(refs.input.scrollHeight, limit)}px`;
   }
 
@@ -413,7 +460,7 @@ export function mountChatUI(handlers = {}) {
     const value = estimateTokens(refs.input.value);
     if (refs.tokens) {
       refs.tokens.textContent = formatCount(value);
-      refs.tokens.title = `≈${value} токенов`;
+      refs.tokens.title = `≈${value} токенов в запросе`;
     }
   }
 
@@ -424,17 +471,13 @@ export function mountChatUI(handlers = {}) {
   function saveDraft(value) {
     try {
       localStorage.setItem(draftKey(), value !== undefined ? String(value) : refs.input.value);
-    } catch (_) {
-      /* приватный режим */
-    }
+    } catch (_) { /* приватный режим */ }
   }
 
   function clearDraft() {
     try {
       localStorage.removeItem(draftKey());
-    } catch (_) {
-      /* noop */
-    }
+    } catch (_) { /* noop */ }
   }
 
   function setSession(sessionId) {
@@ -447,9 +490,12 @@ export function mountChatUI(handlers = {}) {
     }
     refs.input.value = draft;
     if (refs.fsInput) refs.fsInput.value = draft;
+    state.improveBackup = '';
+    if (refs.improveUndo) refs.improveUndo.hidden = true;
     autosize();
     updateTokenCount();
     updateFsCounter();
+    schedulePreflight();
   }
 
   function setInput(text, focus = true) {
@@ -457,6 +503,7 @@ export function mountChatUI(handlers = {}) {
     autosize();
     updateTokenCount();
     saveDraft();
+    schedulePreflight();
     if (focus) focusInput();
   }
 
@@ -466,9 +513,7 @@ export function mountChatUI(handlers = {}) {
         refs.input.focus();
         const length = refs.input.value.length;
         refs.input.setSelectionRange(length, length);
-      } catch (_) {
-        /* noop */
-      }
+      } catch (_) { /* noop */ }
     });
   }
 
@@ -481,9 +526,100 @@ export function mountChatUI(handlers = {}) {
     }
     refs.input.value = '';
     clearDraft();
+    state.improveBackup = '';
+    if (refs.improveUndo) refs.improveUndo.hidden = true;
     autosize();
     updateTokenCount();
-    await handlers.onSend?.({ text, mode: state.mode });
+    schedulePreflight();
+    await handlers.onSend?.({ text, mode: state.tariff });
+  }
+
+  /* ------------------------------ тарифы и прогноз */
+
+  function buildTariffStrip() {
+    if (!refs.tariffStrip) return;
+    refs.tariffStrip.replaceChildren();
+    tariffList().forEach((cfg) => {
+      const element = button('tariff-btn', `${cfg.icon} ${cfg.label}`, () => setTariff(cfg.id));
+      element.dataset.tariff = cfg.id;
+      element.title = cfg.hint;
+      refs.tariffStrip.appendChild(element);
+    });
+  }
+
+  function setTariff(id) {
+    state.tariff = normalizeTariff(id);
+    refs.tariffStrip?.querySelectorAll('.tariff-btn').forEach((element) => {
+      const active = element.dataset.tariff === state.tariff;
+      element.classList.toggle('is-active', active);
+      element.setAttribute('aria-pressed', String(active));
+    });
+    handlers.onTariffChange?.(state.tariff);
+    schedulePreflight();
+  }
+
+  function renderPreflight(info) {
+    state.lastPreflight = info;
+    if (refs.preflight) refs.preflight.textContent = info?.text || '';
+    if (refs.downgrade) {
+      const suggestion = info?.suggestion;
+      if (suggestion) {
+        refs.downgrade.hidden = false;
+        refs.downgrade.textContent = suggestion.text;
+        refs.downgrade.dataset.tariff = suggestion.tariffId;
+      } else {
+        refs.downgrade.hidden = true;
+      }
+    }
+  }
+
+  async function refreshPreflight() {
+    if (typeof handlers.onPreflight !== 'function') return;
+    try {
+      const info = await handlers.onPreflight({ text: refs.input.value, tariffId: state.tariff });
+      renderPreflight(info);
+    } catch (_) {
+      renderPreflight(null);
+    }
+  }
+
+  function schedulePreflight() {
+    clearTimeout(preflightTimer);
+    preflightTimer = setTimeout(() => { refreshPreflight(); }, 320);
+  }
+
+  /* ------------------------------ улучшение ТЗ */
+
+  async function improve() {
+    const raw = refs.input.value.trim();
+    if (!raw) {
+      ctx.toast('Сначала напишите идею обычными словами', 'error');
+      focusInput();
+      return;
+    }
+    if (typeof handlers.onImprove !== 'function') return;
+    if (refs.improve) refs.improve.disabled = true;
+    try {
+      const result = await handlers.onImprove(raw);
+      const improved = String(result?.improved || '').trim();
+      if (!improved) {
+        ctx.toast(result?.error || 'Не удалось улучшить ТЗ', 'error');
+        return;
+      }
+      if (!state.improveBackup) state.improveBackup = raw;
+      setInput(improved);
+      if (refs.improveUndo) refs.improveUndo.hidden = false;
+      ctx.toast(result?.via === 'ai' ? 'ТЗ улучшено ✨' : 'ТЗ собрано локально', 'ok');
+    } finally {
+      if (refs.improve) refs.improve.disabled = false;
+    }
+  }
+
+  function undoImprove() {
+    if (!state.improveBackup) return;
+    setInput(state.improveBackup);
+    state.improveBackup = '';
+    if (refs.improveUndo) refs.improveUndo.hidden = true;
   }
 
   /* ------------------------------ этапы */
@@ -523,18 +659,6 @@ export function mountChatUI(handlers = {}) {
     if (refs.stop) refs.stop.hidden = !state.busy;
   }
 
-  /* ------------------------------ режим */
-
-  function setMode(mode) {
-    state.mode = mode === 'master' ? 'master' : 'economy';
-    refs.modeSwitch?.querySelectorAll('.mode-btn').forEach((btn) => {
-      const active = btn.dataset.mode === state.mode;
-      btn.classList.toggle('is-active', active);
-      btn.setAttribute('aria-pressed', String(active));
-    });
-    handlers.onModeChange?.(state.mode);
-  }
-
   /* ------------------------------ полноэкранный редактор */
 
   function updateFsCounter() {
@@ -550,9 +674,7 @@ export function mountChatUI(handlers = {}) {
     const length = refs.fsInput.value.length;
     try {
       refs.fsInput.setSelectionRange(length, length);
-    } catch (_) {
-      /* noop */
-    }
+    } catch (_) { /* noop */ }
   }
 
   function closeFullscreen() {
@@ -562,6 +684,7 @@ export function mountChatUI(handlers = {}) {
     autosize();
     updateTokenCount();
     saveDraft();
+    schedulePreflight();
     focusInput();
   }
 
@@ -576,6 +699,7 @@ export function mountChatUI(handlers = {}) {
     autosize();
     updateTokenCount();
     saveDraft();
+    schedulePreflight();
   });
 
   refs.input.addEventListener('keydown', (event) => {
@@ -606,8 +730,14 @@ export function mountChatUI(handlers = {}) {
     }
   });
 
-  refs.modeSwitch?.querySelectorAll('.mode-btn').forEach((btn) => {
-    btn.addEventListener('click', () => setMode(btn.dataset.mode));
+  refs.improve?.addEventListener('click', improve);
+  refs.improveUndo?.addEventListener('click', undoImprove);
+
+  refs.downgrade?.addEventListener('click', () => {
+    const suggestion = state.lastPreflight?.suggestion;
+    if (!suggestion) return;
+    setTariff(suggestion.tariffId);
+    handlers.onDowngrade?.(suggestion);
   });
 
   refs.files?.addEventListener('click', () => handlers.onFiles?.());
@@ -621,10 +751,12 @@ export function mountChatUI(handlers = {}) {
     chip.addEventListener('click', () => setInput(chip.dataset.prompt || ''));
   });
 
-  setMode('economy');
+  buildTariffStrip();
+  setTariff(state.tariff);
   setBusy(false);
   updateTokenCount();
   render([]);
+  schedulePreflight();
 
   return {
     render,
@@ -637,15 +769,19 @@ export function mountChatUI(handlers = {}) {
     setBusy,
     showStage,
     hideStage,
-    setMode,
-    getMode: () => state.mode,
+    setTariff,
+    getTariff: () => state.tariff,
     setInput,
     getInput: () => refs.input.value,
     focusInput,
     openFullscreen,
     closeFullscreen,
+    refreshPreflight,
     setTokenCount(value) {
       if (refs.tokens) refs.tokens.textContent = formatCount(value);
+    },
+    setBudget(text) {
+      if (refs.budget) refs.budget.textContent = String(text || '');
     },
     scrollToBottom,
     getSessionId: () => state.sessionId,

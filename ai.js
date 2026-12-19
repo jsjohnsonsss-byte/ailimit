@@ -1,26 +1,25 @@
 /* =========================================================================
  * ai.js — универсальный OpenAI-совместимый шлюз AILimit
- *  • 4 тарифа (economy / expert / pro / master), max_tokens до 16384
- *  • ping() принимает content ИЛИ reasoning_content
- *  • двухэтапный запрос + догенерация хвоста оборванного файла
+ *  • параметры запроса берутся из профиля ключа (max_tokens, temperature,
+ *    reasoning-фолбэк, response_format) — без пересборки APK
+ *  • текст ответа ищется по цепочке: message.content → delta.content →
+ *    choice.text → reasoning_content
+ *  • пустой HTTP 200 превращается в ошибку с rawResponseSnippet (350 симв.)
  * ========================================================================= */
 
 import { redactSecrets, universalFetch } from './net.js';
 import { getKey, getProject } from './db.js';
 import { estimateTokens, normalizeTariff, tariff } from './economy.js';
-import { cleanTail } from './parser.js';
 
 export { estimateTokens };
 
 export const AI_TIMEOUT_MS = 180_000;
 export const PING_MAX_TOKENS = 200;
-export const MAX_TOKENS = 16384;
-
+export const MAX_TOKENS = 8192;
+export const DEFAULT_TEMPERATURE = 0.3;
+export const RAW_SNIPPET_LIMIT = 350;
 export const MAX_TOKENS_BY_MODE = Object.freeze({
-  economy: 8192,
-  expert: 12288,
-  pro: 16384,
-  master: 16384,
+  economy: 8192, expert: 8192, pro: 8192, master: 8192,
 });
 
 export const PRESETS = Object.freeze({
@@ -52,7 +51,8 @@ export const PRESETS = Object.freeze({
     }),
   }),
   google: Object.freeze({
-    id: 'google', label: 'Google AI Studio', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', rub: false,
+    id: 'google', label: 'Google AI Studio',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', rub: false,
     models: Object.freeze({
       economy: 'gemini-2.5-flash-lite', expert: 'gemini-2.5-flash',
       pro: 'gemini-3.8-flash', master: 'gemini-3.1-pro-preview',
@@ -65,7 +65,9 @@ export const PRESETS = Object.freeze({
 });
 
 export const PRESET_LIST = Object.freeze(
-  Object.values(PRESETS).map((preset) => ({ id: preset.id, label: preset.label, baseUrl: preset.baseUrl, rub: preset.rub })),
+  Object.values(PRESETS).map((preset) => ({
+    id: preset.id, label: preset.label, baseUrl: preset.baseUrl, rub: preset.rub,
+  })),
 );
 
 export function resolvePreset(id = 'aitunnel') {
@@ -96,18 +98,44 @@ export function buildHeaders(preset, keyRecord = {}) {
   return headers;
 }
 
+/* --------------------------------------------------------------- параметры */
+
+export function readOptions(keyRecord = {}) {
+  const meta = keyRecord && keyRecord.meta && typeof keyRecord.meta === 'object' ? keyRecord.meta : {};
+  const options = meta.options && typeof meta.options === 'object' ? meta.options : {};
+  const maxTokens = Number(options.maxTokens);
+  const temperature = Number(options.temperature);
+  const routerModel = String(options.routerModel || '').trim();
+  const advisorModel = String(options.advisorModel || '').trim();
+
+  return {
+    maxTokens: Number.isFinite(maxTokens) && maxTokens >= 256
+      ? Math.min(Math.round(maxTokens), 64000)
+      : MAX_TOKENS,
+    temperature: Number.isFinite(temperature)
+      ? Math.min(Math.max(temperature, 0), 1.5)
+      : DEFAULT_TEMPERATURE,
+    readReasoning: options.readReasoning !== false,
+    jsonMode: options.jsonMode === true,
+    routerModel,
+    advisorModel,
+  };
+}
+
 export function resolveConnection(project, key, { mode = 'expert', provider } = {}) {
   const record = key || {};
   const preset = resolvePreset(record.provider || provider || 'aitunnel');
   const tariffId = normalizeTariff(mode);
+  const options = readOptions(record);
+
   const projectModels = (project && project.meta && project.meta.models) || {};
   const keyModels = (record.meta && record.meta.models) || {};
-
   const manual = String(projectModels[tariffId] || '').trim();
   const perKey = String(keyModels[tariffId] || '').trim();
   const legacy = tariffId === 'economy' ? String(record.model || '').trim() : '';
   const presetModel = String((preset.models && preset.models[tariffId]) || '').trim();
-  const model = (manual || perKey || legacy || presetModel).trim();
+  const economyModel = String((preset.models && preset.models.economy) || '').trim();
+  const model = (manual || perKey || legacy || presetModel || economyModel).trim();
 
   return {
     id: preset.id,
@@ -119,11 +147,28 @@ export function resolveConnection(project, key, { mode = 'expert', provider } = 
     model,
     mode: tariffId,
     rub: Boolean(preset.rub),
-    maxTokens: MAX_TOKENS_BY_MODE[tariffId] || MAX_TOKENS,
+    maxTokens: options.maxTokens,
+    temperature: options.temperature,
+    readReasoning: options.readReasoning,
+    jsonMode: options.jsonMode,
+    routerModel: options.routerModel || economyModel || model,
+    advisorModel: options.advisorModel || options.routerModel || economyModel || model,
     headers: buildHeaders(preset, record),
     keyId: record.id || null,
     keyLabel: record.label || '',
   };
+}
+
+export function serviceModel(connection, kind = 'router') {
+  if (!connection) return '';
+  return kind === 'advisor'
+    ? String(connection.advisorModel || connection.model || '')
+    : String(connection.routerModel || connection.model || '');
+}
+
+export function withServiceModel(connection, kind = 'router') {
+  if (!connection) throw new Error('withServiceModel: не передано подключение');
+  return { ...connection, model: serviceModel(connection, kind) || connection.model };
 }
 
 export async function loadConnection(projectId, { mode = 'expert', keyId = null } = {}) {
@@ -142,29 +187,83 @@ export async function loadConnection(projectId, { mode = 'expert', keyId = null 
 
 function textFromParts(content) {
   if (typeof content === 'string') return content;
-  if (!Array.isArray(content)) return '';
+  if (!content) return '';
+  if (!Array.isArray(content)) {
+    if (typeof content === 'object' && typeof content.text === 'string') return content.text;
+    return '';
+  }
   return content
     .map((part) => {
       if (!part) return '';
       if (typeof part === 'string') return part;
-      return part.text || part.content || '';
+      if (typeof part.text === 'string') return part.text;
+      if (typeof part.content === 'string') return part.content;
+      return '';
     })
     .join('\n');
 }
 
-export function extractAnswer(data) {
+export function rawSnippet(data) {
+  if (data === null || data === undefined) return '';
+  let text;
+  try {
+    text = typeof data === 'string' ? data : JSON.stringify(data);
+  } catch (_) {
+    text = String(data);
+  }
+  return redactSecrets(String(text || '').slice(0, RAW_SNIPPET_LIMIT));
+}
+
+export function extractAnswer(data, { readReasoning = true } = {}) {
   const choice = (data && data.choices && data.choices[0]) || {};
   const message = choice.message || {};
+  const delta = choice.delta || {};
+  const reasoning = String(
+    message.reasoning_content || message.reasoning || delta.reasoning_content || '',
+  ).trim();
+
+  const candidates = [
+    ['message.content', textFromParts(message.content)],
+    ['delta.content', textFromParts(delta.content)],
+    ['choice.text', typeof choice.text === 'string' ? choice.text : ''],
+  ];
+
+  let content = '';
+  let source = 'none';
+  for (const [name, value] of candidates) {
+    const text = String(value || '').trim();
+    if (text) {
+      content = text;
+      source = name;
+      break;
+    }
+  }
+
+  if (!content && readReasoning && reasoning) {
+    content = reasoning;
+    source = 'reasoning_content';
+  }
+
   return {
-    content: textFromParts(message.content).trim(),
-    reasoning: String(message.reasoning_content || message.reasoning || '').trim(),
+    content,
+    reasoning,
+    source,
+    fromReasoning: source === 'reasoning_content',
     finishReason: choice.finish_reason || '',
     usage: data?.usage || null,
     model: data?.model || '',
   };
 }
 
-/* --------------------------------------------------------------- остановка */
+export class EmptyAnswerError extends Error {
+  constructor(message, { rawResponseSnippet = '', status = 0, model = '' } = {}) {
+    super(message);
+    this.name = 'EmptyAnswerError';
+    this.rawResponseSnippet = rawResponseSnippet;
+    this.status = status;
+    this.model = model;
+  }
+}
 
 export class AbortedError extends Error {
   constructor(message = 'Запрос остановлен пользователем') {
@@ -192,19 +291,32 @@ export function raceAbort(promise, signal) {
 /* --------------------------------------------------------------- запросы */
 
 export async function chatCompletion({
-  connection, messages, maxTokens, temperature, topP, signal, timeoutMs = AI_TIMEOUT_MS, extra = {},
+  connection, messages, maxTokens, temperature, topP, signal,
+  timeoutMs = AI_TIMEOUT_MS, extra = {}, jsonMode,
 }) {
   if (!connection) throw new Error('chatCompletion: не передано подключение');
-  const fallback = MAX_TOKENS_BY_MODE[normalizeTariff(connection.mode)] || MAX_TOKENS;
+  if (!connection.model) throw new Error('Не задан ID модели AI-шлюза');
+
+  const limit = Number(maxTokens) > 0
+    ? Number(maxTokens)
+    : (Number(connection.maxTokens) > 0 ? Number(connection.maxTokens) : MAX_TOKENS);
+  const temp = typeof temperature === 'number'
+    ? temperature
+    : (typeof connection.temperature === 'number' ? connection.temperature : DEFAULT_TEMPERATURE);
+  const useJson = jsonMode === undefined || jsonMode === null
+    ? Boolean(connection.jsonMode)
+    : Boolean(jsonMode);
+
   const payload = {
     model: connection.model,
     messages: Array.isArray(messages) ? messages : [],
     stream: false,
-    max_tokens: Number(maxTokens) > 0 ? Number(maxTokens) : fallback,
-    temperature: typeof temperature === 'number' ? temperature : 0.2,
+    max_tokens: limit,
+    temperature: temp,
     ...extra,
   };
   if (typeof topP === 'number') payload.top_p = topP;
+  if (useJson) payload.response_format = { type: 'json_object' };
 
   const started = Date.now();
   const response = await raceAbort(
@@ -233,11 +345,35 @@ export async function chatCompletion({
       status: response.status,
       latencyMs,
       error: redactSecrets(`${connection.label || 'AI'}: HTTP ${response.status}${detail ? ` — ${String(detail).slice(0, 300)}` : ''}`),
+      rawResponseSnippet: rawSnippet(data || response.body),
     };
   }
-  if (!data) return { ok: false, status: response.status, latencyMs, error: 'Ответ шлюза не является корректным JSON' };
 
-  const answer = extractAnswer(data);
+  if (!data) {
+    return {
+      ok: false,
+      status: response.status,
+      latencyMs,
+      error: 'Ответ шлюза не является корректным JSON',
+      rawResponseSnippet: rawSnippet(response.body),
+    };
+  }
+
+  const answer = extractAnswer(data, { readReasoning: connection.readReasoning !== false });
+
+  if (!answer.content) {
+    return {
+      ok: false,
+      status: response.status,
+      latencyMs,
+      empty: true,
+      model: connection.model,
+      answer,
+      error: `Пустой ответ ${connection.label || 'AI'} (HTTP ${response.status}) — модель ${connection.model} не вернула текст`,
+      rawResponseSnippet: rawSnippet(data),
+    };
+  }
+
   return {
     ok: true,
     status: response.status,
@@ -265,18 +401,19 @@ export async function ping({ connection, model, signal, timeoutMs = 45_000 } = {
     temperature: 0,
     signal,
     timeoutMs,
+    jsonMode: false,
   });
 
-  if (!result.ok) return { ok: false, error: result.error, latencyMs: result.latencyMs, model: target.model };
-  const { content, reasoning, usage } = result.answer;
-  if (!content && !reasoning) {
+  if (!result.ok) {
     return {
       ok: false,
-      error: `Модель ${target.model} вернула пустой ответ (ни content, ни reasoning_content)`,
+      error: result.error,
       latencyMs: result.latencyMs,
       model: target.model,
+      rawResponseSnippet: result.rawResponseSnippet || '',
     };
   }
+  const { content, reasoning, usage, source } = result.answer;
   return {
     ok: true,
     latencyMs: result.latencyMs,
@@ -284,7 +421,8 @@ export async function ping({ connection, model, signal, timeoutMs = 45_000 } = {
     content: content.slice(0, 120),
     reasoning: reasoning.slice(0, 120),
     usage,
-    usedReasoning: !content && Boolean(reasoning),
+    source,
+    usedReasoning: source === 'reasoning_content',
   };
 }
 
@@ -323,7 +461,11 @@ export function parseRouterAnswer(text) {
     };
   } catch (_) {
     const matches = body.match(/[\w./-]+\.(?:js|mjs|ts|json|css|html|md|py|go|rs|java|kt|yml|yaml)/g) || [];
-    return { files: [...new Set(matches)].slice(0, 5), reason: 'маршрутизатор вернул не-JSON, пути извлечены регуляркой', via: 'router-regex' };
+    return {
+      files: [...new Set(matches)].slice(0, 5),
+      reason: 'маршрутизатор вернул не-JSON, пути извлечены регуляркой',
+      via: 'router-regex',
+    };
   }
 }
 
@@ -336,6 +478,8 @@ const KEYWORD_HINTS = [
   { re: /(github|коммит|репозитор|rollback)/i, names: ['github.js'] },
   { re: /(сеть|запрос|fetch|http|токен|ключ)/i, names: ['net.js'] },
   { re: /(хранен|indexeddb|снапшот|snapshot)/i, names: ['db.js'] },
+  { re: /(тариф|цена|бюджет|экономик)/i, names: ['economy.js'] },
+  { re: /(диагност|советник|улучш)/i, names: ['advisor.js'] },
 ];
 
 function matchPath(paths, candidate) {
@@ -368,7 +512,9 @@ export function heuristicFiles(userMessage, tree = [], manualFiles = [], limit =
     if (!hint.re.test(text)) continue;
     const candidate = paths.find((path) => {
       if (picked.has(path)) return false;
-      return hint.names ? hint.names.includes(path.split('/').pop()) : hint.ext.some((ext) => path.endsWith(ext));
+      return hint.names
+        ? hint.names.includes(path.split('/').pop())
+        : hint.ext.some((ext) => path.endsWith(ext));
     });
     if (candidate) picked.add(candidate);
   }
@@ -380,13 +526,18 @@ export function heuristicFiles(userMessage, tree = [], manualFiles = [], limit =
 }
 
 export async function routeFiles({
-  connection, userMessage, architecture = '', tree = [], manualFiles = [], limit = 3, signal, onStage = () => {},
+  connection, userMessage, architecture = '', tree = [], manualFiles = [], limit = 3,
+  signal, onStage = () => {},
 }) {
   const paths = tree.map((item) => (typeof item === 'string' ? item : item?.path)).filter(Boolean);
   const fallback = heuristicFiles(userMessage, paths, manualFiles, limit);
-  if (!paths.length) return { files: fallback, reason: 'дерево проекта пусто — маршрутизация по эвристике', via: 'heuristic' };
+  if (!paths.length) {
+    return { files: fallback, reason: 'дерево проекта пусто — маршрутизация по эвристике', via: 'heuristic' };
+  }
 
-  const manual = manualFiles.length ? `Прикреплено пользователем: ${manualFiles.join(', ')}` : 'Пользователь файлы не прикреплял.';
+  const manual = manualFiles.length
+    ? `Прикреплено пользователем: ${manualFiles.join(', ')}`
+    : 'Пользователь файлы не прикреплял.';
   const prompt = [
     `Задача пользователя:\n${redactSecrets(userMessage).slice(0, 2000)}`,
     `\nARCHITECTURE.md:\n${redactSecrets(architecture).slice(0, 4000) || '(файла нет)'}`,
@@ -396,15 +547,18 @@ export async function routeFiles({
   ].join('\n');
 
   onStage({ stage: 'router', message: 'Маршрутизатор выбирает файлы…' });
+  const routerConnection = withServiceModel(connection, 'router');
   const result = await chatCompletion({
-    connection,
+    connection: routerConnection,
     messages: [{ role: 'system', content: ROUTER_SYSTEM }, { role: 'user', content: prompt }],
     maxTokens: 500,
     temperature: 0,
     signal,
     timeoutMs: 90_000,
   });
-  if (!result.ok) return { files: fallback, reason: `маршрутизатор недоступен: ${result.error}`, via: 'heuristic' };
+  if (!result.ok) {
+    return { files: fallback, reason: `маршрутизатор недоступен: ${result.error}`, via: 'heuristic' };
+  }
 
   const parsed = parseRouterAnswer(`${result.answer.content}\n${result.answer.reasoning}`);
   const valid = parsed.files.map((file) => matchPath(paths, file)).filter(Boolean);
@@ -414,6 +568,7 @@ export async function routeFiles({
     files: merged.length ? merged : fallback,
     reason: parsed.reason || 'выбор маршрутизатора',
     via: merged.length ? parsed.via : 'heuristic',
+    model: routerConnection.model,
   };
 }
 
@@ -455,9 +610,11 @@ function trimHistory(history, budget) {
 export function buildMainMessages({
   architecture = '', files = [], history = [], userMessage = '', preset = 'standard', maxChars = 60_000,
 }) {
-  const system = [MAIN_SYSTEM, `Пресет строгости проекта: ${preset}.`, architecture ? `ARCHITECTURE.md:\n${architecture}` : '']
-    .filter(Boolean)
-    .join('\n\n');
+  const system = [
+    MAIN_SYSTEM,
+    `Пресет строгости проекта: ${preset}.`,
+    architecture ? `ARCHITECTURE.md:\n${architecture}` : '',
+  ].filter(Boolean).join('\n\n');
 
   const budget = Math.max(6000, maxChars - system.length);
   const kept = [];
@@ -518,11 +675,20 @@ export async function runAssistant({
   const result = await chatCompletion({
     connection,
     messages,
-    maxTokens: maxTokens || connection.maxTokens || MAX_TOKENS,
-    temperature: connection.tariffId === 'master' ? 0.15 : 0.25,
+    maxTokens: Number(maxTokens) > 0 ? Number(maxTokens) : connection.maxTokens,
+    temperature: connection.temperature,
     signal,
+    jsonMode: false,
   });
-  if (!result.ok) throw new Error(result.error);
+
+  if (!result.ok) {
+    const error = new EmptyAnswerError(result.error, {
+      rawResponseSnippet: result.rawResponseSnippet || '',
+      status: result.status || 0,
+      model: connection.model,
+    });
+    throw error;
+  }
 
   return {
     connection,
@@ -564,15 +730,30 @@ export async function continueFileTail({
       { role: 'system', content: CONTINUE_SYSTEM },
       { role: 'user', content: redactSecrets(prompt) },
     ],
-    maxTokens,
+    maxTokens: Number(maxTokens) > 0 ? Number(maxTokens) : connection.maxTokens,
     temperature: 0.1,
     signal,
+    jsonMode: false,
   });
-  if (!result.ok) return { ok: false, error: result.error, tail: '' };
+  if (!result.ok) {
+    return {
+      ok: false,
+      error: result.error,
+      tail: '',
+      rawResponseSnippet: result.rawResponseSnippet || '',
+    };
+  }
 
   const raw = `${result.answer.content}\n${result.answer.reasoning}`;
-  const tail = cleanTail(raw);
-  if (!tail.trim()) return { ok: false, error: 'Модель вернула пустое продолжение', tail: '' };
+  const tail = String(raw || '').trim();
+  if (!tail) {
+    return {
+      ok: false,
+      error: 'Модель вернула пустое продолжение',
+      tail: '',
+      rawResponseSnippet: result.rawResponseSnippet || '',
+    };
+  }
   return {
     ok: true,
     tail,

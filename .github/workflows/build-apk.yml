@@ -19,6 +19,9 @@ jobs:
         node-version: '24.x'
         cache: 'npm'
 
+    - name: Generate package-lock.json
+      run: npm install --package-lock-only
+
     - name: Setup Java
       uses: actions/setup-java@v3
       with:

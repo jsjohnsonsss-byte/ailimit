@@ -1,10 +1,9 @@
 /* =========================================================================
  * github.js — GitHub REST API v3 для AILimit
  *  • Base64 для UTF-8/кириллицы через TextEncoder/TextDecoder
- *  • checkAccess() без ложной ошибки прав на пустом репозитории
- *  • двухрежимный коммиттер: Contents API (первый коммит) + Git Trees API
- *  • снапшоты перед перезаписью и откат (Rollback)
- *  • диагностика упавших сборок через check-run annotations
+ *  • 404 и 409 ("Git Repository is empty") трактуются как «ещё не существует»
+ *  • commitEntries: первый коммит в пустой репозиторий — через Contents API
+ *  • снапшоты перед перезаписью, откат (Rollback), диагностика check-runs
  * ========================================================================= */
 
 import { redactSecrets, universalFetch } from './net.js';
@@ -14,7 +13,10 @@ const API_ROOT = 'https://api.github.com';
 const ACCEPT = 'application/vnd.github+json';
 const API_VERSION = '2022-11-28';
 const CHUNK = 0x8000;
-const BLOB_ENDPOINT = (o, r) => `/repos/${o}/${r}/git/blobs`;
+
+export const MEMORY_PATHS = Object.freeze(['ARCHITECTURE.md', 'DEVLOG.md', '.ai-rules.md']);
+
+const CODE_RE = /\.(m?js|cjs|jsx|ts|tsx|json|css|html|md|ya?ml|py|go|rs|java|kt|sh|txt)$/i;
 
 /* ----------------------------------------------------------- base64 / utf8 */
 
@@ -29,7 +31,7 @@ export function encodeBase64(input) {
 }
 
 export function decodeBase64(input) {
-  const clean = String(input ?? '').replace(/[\s]/g, '');
+  const clean = String(input ?? '').replace(/\s/g, '');
   if (!clean) return '';
   let binary;
   try {
@@ -52,6 +54,13 @@ export function normalizePath(input) {
 
 function encodePath(input) {
   return normalizePath(input).split('/').map((segment) => encodeURIComponent(segment)).join('/');
+}
+
+/* 404 — объекта нет; 409 — репозиторий пуст. Для чтения это одно и то же. */
+function isEmptyLike(result) {
+  if (!result) return false;
+  if (result.status === 404 || result.status === 409) return true;
+  return /empty/i.test(String(result?.data?.message || ''));
 }
 
 /* --------------------------------------------------------------- клиент */
@@ -116,13 +125,13 @@ export class GitHubClient {
     return { ok: response.ok, status: response.status, data, response };
   }
 
-  _errorMessage(action, result) {
+  _error(action, result) {
     const detail = result?.data?.message || result?.data?.errors?.[0]?.message || '';
     const hints = {
       401: 'Токен недействителен или истёк.',
       403: 'Недостаточно прав или исчерпан лимит запросов.',
       404: 'Объект не найден (репозиторий, ветка или файл).',
-      409: 'Репозиторий пуст.',
+      409: 'Репозиторий пуст — сначала нужен первый коммит.',
       422: 'Невалидные данные запроса (устаревший sha или неверная ветка).',
     };
     const hint = hints[result?.status] || '';
@@ -130,7 +139,9 @@ export class GitHubClient {
   }
 
   async probeWrite() {
-    const res = await this.request('POST', BLOB_ENDPOINT(this.owner, this.repo), { json: { content: 'ailimit-probe', encoding: 'utf-8' } });
+    const res = await this.request('POST', `/repos/${this.owner}/${this.repo}/git/blobs`, {
+      json: { content: 'ailimit-probe', encoding: 'utf-8' },
+    });
     if (res.ok) return { writable: true, empty: false };
     if (res.status === 409) return { writable: true, empty: true };
     return { writable: false, empty: false };
@@ -139,15 +150,15 @@ export class GitHubClient {
   async getRepo() {
     const res = await this.request('GET', `/repos/${this.owner}/${this.repo}`);
     if (res.status === 404) return null;
-    if (!res.ok) throw new Error(this._errorMessage('Чтение репозитория', res));
+    if (!res.ok) throw new Error(this._error('Чтение репозитория', res));
     return res.data;
   }
 
   async isEmptyRepo() {
     if (this._emptyCache !== null) return this._emptyCache;
     const contents = await this.request('GET', `/repos/${this.owner}/${this.repo}/contents/`);
-    let empty = contents.status === 404 && /empty/i.test(contents.data?.message || '');
-    if (contents.status === 404 && !empty) {
+    let empty = isEmptyLike(contents);
+    if (!empty) {
       const refs = await this.request('GET', `/repos/${this.owner}/${this.repo}/git/refs/heads`);
       if (refs.ok && Array.isArray(refs.data)) empty = refs.data.length === 0;
     }
@@ -155,19 +166,32 @@ export class GitHubClient {
     return empty;
   }
 
-  async getHead(branch = this.branch) {
-    const ref = await this.request('GET', `/repos/${this.owner}/${this.repo}/git/ref/heads/${encodePath(branch)}`);
-    if (ref.status === 404) return null;
-    if (!ref.ok) throw new Error(this._errorMessage(`Чтение ветки ${branch}`, ref));
+  async tryHead(branch = this.branch) {
+    const target = String(branch || this.branch || 'main').trim();
+    const ref = await this.request('GET', `/repos/${this.owner}/${this.repo}/git/ref/heads/${encodePath(target)}`);
+    if (!ref.ok) {
+      if (isEmptyLike(ref)) return null;
+      throw new Error(this._error(`Чтение ветки ${target}`, ref));
+    }
     const commitSha = ref.data?.object?.sha;
     if (!commitSha) return null;
     const commit = await this.request('GET', `/repos/${this.owner}/${this.repo}/git/commits/${commitSha}`);
-    if (!commit.ok) throw new Error(this._errorMessage('Чтение коммита', commit));
-    return { branch, commitSha, treeSha: commit.data?.tree?.sha || null };
+    if (!commit.ok) {
+      if (isEmptyLike(commit)) return null;
+      throw new Error(this._error('Чтение коммита', commit));
+    }
+    return { branch: target, commitSha, treeSha: commit.data?.tree?.sha || null };
+  }
+
+  async getHead(branch = this.branch) {
+    return this.tryHead(branch);
   }
 
   async checkAccess() {
-    const state = { ok: false, canRead: false, canWrite: false, isEmpty: false, branchExists: false, permissions: null, defaultBranch: null, status: 0, message: '' };
+    const state = {
+      ok: false, canRead: false, canWrite: false, isEmpty: false, branchExists: false,
+      permissions: null, defaultBranch: null, status: 0, message: '',
+    };
     if (!this.token) {
       state.message = 'GitHub-токен не задан: добавьте его в разделе «Ключи».';
       return state;
@@ -177,18 +201,18 @@ export class GitHubClient {
     state.status = repoRes.status;
     if (repoRes.status === 401) { state.message = 'Токен недействителен или истёк (401).'; return state; }
     if (repoRes.status === 404) { state.message = `Репозиторий ${this.fullName} не найден или недоступен токену (404).`; return state; }
-    if (!repoRes.ok) { state.message = this._errorMessage('Проверка репозитория', repoRes); return state; }
+    if (!repoRes.ok) { state.message = this._error('Проверка репозитория', repoRes); return state; }
 
     state.canRead = true;
     state.permissions = repoRes.data?.permissions || null;
     state.defaultBranch = repoRes.data?.default_branch || this.branch;
     const branchName = this.branch || state.defaultBranch || 'main';
 
-    const branchRes = await this.request('GET', `/repos/${this.owner}/${this.repo}/branches/${encodePath(branchName)}`);
-    state.branchExists = branchRes.ok;
+    const head = await this.tryHead(branchName).catch(() => null);
+    state.branchExists = Boolean(head);
 
-    const contentsRes = await this.request('GET', `/repos/${this.owner}/${this.repo}/contents/`);
-    const emptyByContents = contentsRes.status === 404 && /empty/i.test(contentsRes.data?.message || '');
+    const contents = await this.request('GET', `/repos/${this.owner}/${this.repo}/contents/`);
+    const emptyByContents = isEmptyLike(contents);
 
     const push = state.permissions?.push;
     let probe = null;
@@ -219,27 +243,66 @@ export class GitHubClient {
     if (!safe) return null;
     const query = ref ? `?ref=${encodeURIComponent(ref)}` : '';
     const res = await this.request('GET', `/repos/${this.owner}/${this.repo}/contents/${encodePath(safe)}${query}`);
-    if (res.status === 404) return null;
-    if (!res.ok) throw new Error(this._errorMessage(`Чтение ${safe}`, res));
+    if (isEmptyLike(res)) return null;
+    if (!res.ok) throw new Error(this._error(`Чтение ${safe}`, res));
     const data = res.data;
-    if (Array.isArray(data)) throw new Error(`«${safe}» — каталог, а не файл.`);
-    if (!data || data.type !== 'file') return null;
-    return { path: data.path, sha: data.sha, size: data.size ?? 0, content: decodeBase64(data.content || ''), url: data.html_url || '' };
+    if (Array.isArray(data) || !data || data.type !== 'file') return null;
+    return {
+      path: data.path,
+      sha: data.sha,
+      size: data.size ?? 0,
+      content: decodeBase64(data.content || ''),
+      url: data.html_url || '',
+    };
   }
 
-  async readFile(path, ref) {
+  async getFileSha(path, ref = this.branch) {
+    const file = await this.getFile(path, ref);
+    return file?.sha || null;
+  }
+
+  async readFile(path, ref = this.branch) {
     const file = await this.getFile(path, ref);
     return file ? file.content : null;
   }
 
+  async exists(path, ref = this.branch) {
+    return Boolean(await this.getFileSha(path, ref));
+  }
+
   async getTree(ref = this.branch) {
-    const head = await this.getHead(ref);
+    const head = await this.tryHead(ref).catch(() => null);
     if (!head?.treeSha) return [];
     const res = await this.request('GET', `/repos/${this.owner}/${this.repo}/git/trees/${head.treeSha}?recursive=1`);
-    if (!res.ok) throw new Error(this._errorMessage('Чтение дерева файлов', res));
+    if (isEmptyLike(res)) return [];
+    if (!res.ok) throw new Error(this._error('Чтение дерева файлов', res));
     return (res.data?.tree || [])
       .filter((entry) => entry.type === 'blob')
       .map((entry) => ({ path: entry.path, size: entry.size || 0, sha: entry.sha, mode: entry.mode || '100644' }));
+  }
+
+  async listAllPaths(ref = this.branch) {
+    const tree = await this.getTree(ref);
+    return tree.map((entry) => entry.path);
+  }
+
+  async listCodeFiles(ref = this.branch) {
+    const paths = await this.listAllPaths(ref);
+    return paths.filter((path) => CODE_RE.test(path) && !/(^|\/)(node_modules|\.git|dist|build|android)\//.test(path));
+  }
+
+  async getMemoryFiles(ref = this.branch) {
+    const rows = [];
+    for (const path of MEMORY_PATHS) {
+      let file = null;
+      try {
+        file = await this.getFile(path, ref);
+      } catch (error) {
+        file = null;
+      }
+      rows.push({ path, exists: Boolean(file), content: file?.content ?? '', sha: file?.sha || null });
+    }
+    return rows;
   }
 
   async _snapshotBefore(files, branch, reason) {
@@ -250,7 +313,11 @@ export class GitHubClient {
         const current = await this.getFile(file.path, branch);
         if (!current || current.content === file.content) continue;
         saved.push(await addSnapshot(this.projectId, {
-          path: file.path, content: current.content, branch, sha: current.sha, reason,
+          path: file.path,
+          content: current.content,
+          branch,
+          sha: current.sha,
+          reason,
           message: 'Снапшот перед коммитом',
         }));
       } catch (error) {
@@ -260,103 +327,222 @@ export class GitHubClient {
     return saved.filter(Boolean);
   }
 
-  async putContents({ path, content, message, branch = this.branch, sha }) {
+  async putContents({ path, content, message, branch = this.branch, sha = null, bootstrap = false } = {}) {
     const safe = normalizePath(path);
-    const body = {
-      message: String(message || `chore: обновление ${safe}`),
-      content: encodeBase64(content),
-      branch,
+    if (!safe) throw new Error('putContents: пустой путь');
+    const target = String(branch || this.branch || '').trim();
+
+    const body = { message: String(message || `chore: обновление ${safe}`), content: encodeBase64(content) };
+    const knownSha = sha || (await this.getFileSha(safe, target || undefined));
+    if (knownSha) body.sha = knownSha;
+    if (target) body.branch = target;
+
+    const endpoint = `/repos/${this.owner}/${this.repo}/contents/${encodePath(safe)}`;
+    let res = await this.request('PUT', endpoint, { json: body });
+
+    if (!res.ok && bootstrap && [404, 409, 422].includes(res.status)) {
+      delete body.branch;
+      delete body.sha;
+      res = await this.request('PUT', endpoint, { json: body });
+    }
+    if (!res.ok) throw new Error(this._error(`Запись ${safe}`, res));
+
+    this._emptyCache = false;
+    return {
+      path: safe,
+      commitSha: res.data?.commit?.sha || '',
+      commitUrl: res.data?.commit?.html_url || '',
+      sha: res.data?.content?.sha || '',
+      branch: body.branch || target,
     };
-    const existingSha = sha || (await this.getFile(safe, branch))?.sha;
-    if (existingSha) body.sha = existingSha;
-    const res = await this.request('PUT', `/repos/${this.owner}/${this.repo}/contents/${encodePath(safe)}`, { json: body });
-    if (!res.ok) throw new Error(this._errorMessage(`Запись ${safe}`, res));
-    return { path: safe, commitSha: res.data?.commit?.sha || '', commitUrl: res.data?.commit?.html_url || '', sha: res.data?.content?.sha || '' };
   }
 
   async _commitViaTrees(files, message, branch) {
-    let head = await this.getHead(branch);
+    let head = await this.tryHead(branch);
     if (!head) {
-      const repo = await this.getRepo();
+      const repo = await this.getRepo().catch(() => null);
       const baseBranch = repo?.default_branch;
-      if (baseBranch && baseBranch !== branch) head = await this.getHead(baseBranch);
+      if (baseBranch && baseBranch !== branch) {
+        head = await this.tryHead(baseBranch).catch(() => null);
+        if (head) branch = baseBranch;
+      }
     }
 
     const tree = [];
     for (const file of files) {
-      const res = await this.request('POST', BLOB_ENDPOINT(this.owner, this.repo), {
+      const blob = await this.request('POST', `/repos/${this.owner}/${this.repo}/git/blobs`, {
         json: { content: encodeBase64(file.content), encoding: 'base64' },
       });
-      if (!res.ok) throw new Error(this._errorMessage(`Создание blob для ${file.path}`, res));
-      tree.push({ path: file.path, mode: '100644', type: 'blob', sha: res.data?.sha });
+      if (!blob.ok) throw new Error(this._error(`Создание blob для ${file.path}`, blob));
+      tree.push({ path: file.path, mode: '100644', type: 'blob', sha: blob.data?.sha });
     }
 
     const treeBody = { tree };
     if (head?.treeSha) treeBody.base_tree = head.treeSha;
     const treeRes = await this.request('POST', `/repos/${this.owner}/${this.repo}/git/trees`, { json: treeBody });
-    if (!treeRes.ok) throw new Error(this._errorMessage('Создание дерева', treeRes));
+    if (!treeRes.ok) throw new Error(this._error('Создание дерева', treeRes));
 
     const commitRes = await this.request('POST', `/repos/${this.owner}/${this.repo}/git/commits`, {
       json: { message, tree: treeRes.data?.sha, parents: head ? [head.commitSha] : [] },
     });
-    if (!commitRes.ok) throw new Error(this._errorMessage('Создание коммита', commitRes));
+    if (!commitRes.ok) throw new Error(this._error('Создание коммита', commitRes));
     const commitSha = commitRes.data?.sha;
 
     const refRes = head
-      ? await this.request('PATCH', `/repos/${this.owner}/${this.repo}/git/refs/heads/${encodePath(branch)}`, { json: { sha: commitSha, force: false } })
-      : await this.request('POST', `/repos/${this.owner}/${this.repo}/git/refs`, { json: { ref: `refs/heads/${branch}`, sha: commitSha } });
-    if (!refRes.ok) throw new Error(this._errorMessage(`Обновление ветки ${branch}`, refRes));
+      ? await this.request('PATCH', `/repos/${this.owner}/${this.repo}/git/refs/heads/${encodePath(branch)}`, {
+        json: { sha: commitSha, force: false },
+      })
+      : await this.request('POST', `/repos/${this.owner}/${this.repo}/git/refs`, {
+        json: { ref: `refs/heads/${branch}`, sha: commitSha },
+      });
+    if (!refRes.ok) throw new Error(this._error(`Обновление ветки ${branch}`, refRes));
 
     this._emptyCache = false;
-    return { mode: 'trees', branch, commitSha, commitUrl: commitRes.data?.html_url || '', files: files.map((file) => file.path) };
+    return {
+      mode: 'trees',
+      branch,
+      commitSha,
+      commitUrl: commitRes.data?.html_url || '',
+      files: files.map((file) => file.path),
+    };
   }
 
-  async commitFiles(files, { message = '', branch = this.branch, saveSnapshots = true, reason = 'pre-commit' } = {}) {
+  async _sequential(files, message, branch) {
+    const done = [];
+    for (const file of files) {
+      const written = await this.putContents({
+        path: file.path,
+        content: file.content,
+        message: `${message} · ${file.path}`,
+        branch,
+      });
+      done.push(written);
+    }
+    const last = done[done.length - 1] || {};
+    return {
+      mode: 'contents',
+      branch: last.branch || branch,
+      commitSha: last.commitSha || '',
+      commitUrl: last.commitUrl || '',
+      files: files.map((file) => file.path),
+    };
+  }
+
+  async commitEntries(files, { message = '', branch = this.branch, saveSnapshots = true, reason = 'pre-commit' } = {}) {
     const map = new Map();
     (Array.isArray(files) ? files : []).forEach((entry) => {
       const path = normalizePath(entry?.path);
-      if (path) map.set(path, { path, content: typeof entry.content === 'string' ? entry.content : String(entry.content ?? '') });
+      if (!path) return;
+      map.set(path, {
+        path,
+        content: typeof entry.content === 'string' ? entry.content : String(entry.content ?? ''),
+      });
     });
     const list = [...map.values()];
-    if (!list.length) throw new Error('commitFiles: нет файлов для коммита');
+    if (!list.length) throw new Error('commitEntries: нет файлов для коммита');
 
-    const targetBranch = branch || this.branch;
+    let targetBranch = String(branch || this.branch || 'main').trim() || 'main';
     const commitMessage = String(message || '').trim() || `chore: обновление ${list.length} файл(ов)`;
-    const head = await this.getHead(targetBranch);
-    const isEmpty = head === null && await this.isEmptyRepo();
-    const snapshots = saveSnapshots ? await this._snapshotBefore(list, targetBranch, reason) : [];
-
-    if (isEmpty) {
-      const [first, ...rest] = list;
-      const created = await this.putContents({ path: first.path, content: first.content, message: commitMessage, branch: targetBranch });
-      const result = { mode: 'contents', branch: targetBranch, commitSha: created.commitSha, commitUrl: created.commitUrl, files: [first.path], snapshots: snapshots.length, firstCommit: true };
-      if (rest.length) {
-        const tail = await this._commitViaTrees(rest, commitMessage, targetBranch);
-        result.mode = 'contents+trees';
-        result.commitSha = tail.commitSha;
-        result.commitUrl = tail.commitUrl;
-        result.files.push(...tail.files);
-      }
-      return result;
-    }
+    const head = await this.tryHead(targetBranch);
+    const snapshots = saveSnapshots && head ? await this._snapshotBefore(list, targetBranch, reason) : [];
 
     if (!head) {
-      const created = await this._commitViaTrees(list, commitMessage, targetBranch);
-      return { ...created, snapshots: snapshots.length, firstCommit: false };
+      const [first, ...rest] = list;
+      const created = await this.putContents({
+        path: first.path,
+        content: first.content,
+        message: commitMessage,
+        branch: targetBranch,
+        bootstrap: true,
+      });
+
+      let newHead = await this.tryHead(targetBranch).catch(() => null);
+      let notice = '';
+      if (!newHead) {
+        const repo = await this.getRepo().catch(() => null);
+        const fallback = repo?.default_branch;
+        if (fallback && fallback !== targetBranch) {
+          notice = `Первый коммит создан в ветке «${fallback}» (ветка по умолчанию репозитория).`;
+          targetBranch = fallback;
+          this.branch = fallback;
+          newHead = await this.tryHead(fallback).catch(() => null);
+        }
+      }
+
+      const result = {
+        mode: 'contents',
+        branch: created.branch || targetBranch,
+        commitSha: created.commitSha,
+        commitUrl: created.commitUrl,
+        files: [first.path],
+        snapshots: 0,
+        firstCommit: true,
+        notice,
+      };
+      if (!rest.length) return result;
+
+      if (newHead) {
+        try {
+          const tail = await this._commitViaTrees(rest, commitMessage, targetBranch);
+          return { ...tail, snapshots: 0, firstCommit: true, mode: 'contents+trees', notice };
+        } catch (error) {
+          /* переходим к последовательной записи */
+        }
+      }
+      const seq = await this._sequential(rest, commitMessage, targetBranch);
+      return { ...seq, snapshots: 0, firstCommit: true, mode: 'contents+contents', notice };
     }
 
     if (list.length === 1) {
       const only = list[0];
-      const written = await this.putContents({ path: only.path, content: only.content, message: commitMessage, branch: targetBranch });
-      return { mode: 'contents', branch: targetBranch, commitSha: written.commitSha, commitUrl: written.commitUrl, files: [only.path], snapshots: snapshots.length };
+      const written = await this.putContents({
+        path: only.path,
+        content: only.content,
+        message: commitMessage,
+        branch: targetBranch,
+      });
+      return {
+        mode: 'contents',
+        branch: written.branch || targetBranch,
+        commitSha: written.commitSha,
+        commitUrl: written.commitUrl,
+        files: [only.path],
+        snapshots: snapshots.length,
+      };
     }
 
-    const atomic = await this._commitViaTrees(list, commitMessage, targetBranch);
-    return { ...atomic, snapshots: snapshots.length };
+    try {
+      const atomic = await this._commitViaTrees(list, commitMessage, targetBranch);
+      return { ...atomic, snapshots: snapshots.length };
+    } catch (error) {
+      const seq = await this._sequential(list, commitMessage, targetBranch);
+      return { ...seq, snapshots: snapshots.length, fallbackReason: redactSecrets(error?.message || 'trees failed') };
+    }
+  }
+
+  async commitFiles(files, options = {}) {
+    return this.commitEntries(files, options);
   }
 
   async writeFile(path, content, message, options = {}) {
-    return this.commitFiles([{ path, content }], { message, ...options });
+    return this.commitEntries([{ path, content }], { message, ...options });
+  }
+
+  async ensureMemoryFiles(templates = {}, { message = '', branch = this.branch } = {}) {
+    const rows = await this.getMemoryFiles(branch);
+    const missing = [];
+    for (const row of rows) {
+      if (row.exists && row.content.trim()) continue;
+      const content = templates[row.path];
+      if (typeof content === 'string' && content.trim()) missing.push({ path: row.path, content });
+    }
+    if (!missing.length) return { created: [], files: [], missing: 0 };
+    const result = await this.commitEntries(missing, {
+      message: message || 'docs: инициализация памяти проекта (ARCHITECTURE, DEVLOG, .ai-rules)',
+      branch,
+      reason: 'memory-init',
+    });
+    return { ...result, created: result.files };
   }
 
   async rollbackSnapshot(snapshotId, { message } = {}) {
@@ -364,8 +550,10 @@ export class GitHubClient {
     if (!snapshot) throw new Error('Снапшот не найден');
     const stamp = new Date(snapshot.createdAt).toISOString().slice(0, 16).replace('T', ' ');
     const text = message || `revert: откат ${snapshot.path} к версии от ${stamp}`;
-    const result = await this.commitFiles([{ path: snapshot.path, content: snapshot.content }], {
-      message: text, branch: snapshot.branch || this.branch, reason: 'rollback',
+    const result = await this.commitEntries([{ path: snapshot.path, content: snapshot.content }], {
+      message: text,
+      branch: snapshot.branch || this.branch,
+      reason: 'rollback',
     });
     return { ...result, rolledBackTo: snapshot.id, path: snapshot.path };
   }

@@ -114,17 +114,15 @@ jobs:
         shell: bash
         run: npm install --no-audit --no-fund
 
-      - name: Assemble web assets into www
+        name: Assemble web assets into www
         shell: bash
         run: |
           set -euo pipefail
           rm -rf www
           mkdir -p www
-          for src in index.html styles.css app.js db.js net.js github.js ai.js parser.js chat-ui.js sessions.js modals.js onboarding.js; do
+          for src in *.html *.css *.js; do
             if [ -f "$src" ]; then
               cp -f "$src" www/
-            else
-              echo "::notice::пропущен $src (файла ещё нет в репозитории)"
             fi
           done
           for dir in assets public icons; do
@@ -134,6 +132,8 @@ jobs:
           done
           echo "--- www ---"
           ls -la www
+
+      
 
       - name: Add or sync Android platform
         shell: bash

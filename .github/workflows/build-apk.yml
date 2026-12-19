@@ -32,6 +32,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Node.js ${{ env.NODE_VERSION }}
         uses: actions/setup-node@v4
@@ -53,6 +55,8 @@ jobs:
           java -version
           javac -version
           echo "JAVA_HOME=$JAVA_HOME"
+          echo "--- файлы репозитория ---"
+          find . -maxdepth 1 -type f | sort
 
       - name: Cache Android SDK
         uses: actions/cache@v4
@@ -60,10 +64,9 @@ jobs:
           path: ~/android-sdk
           key: android-sdk-${{ runner.os }}-${{ env.ANDROID_SDK_PLATFORM }}-${{ env.ANDROID_BUILD_TOOLS }}-v1
 
-      # ВАЖНО: setup-android@v3 убран — он конфликтует с предустановленным
-      # SDK в /usr/local/lib/android/sdk (cmdline-tools 16.0) и падает с exit 1.
-      # Ставим чистый SDK в $HOME/android-sdk, куда у раннера точно есть права.
-      - name: Install Android SDK (без setup-android)
+      # setup-android@v3 не используем: он конфликтует с предустановленным SDK
+      # в /usr/local/lib/android/sdk (cmdline-tools 16.0) и падает с exit 1.
+      - name: Install Android SDK
         shell: bash
         run: |
           set -euo pipefail
@@ -77,7 +80,6 @@ jobs:
             echo "Скачиваю Android command-line tools..."
             rm -rf "$SDK_ROOT/cmdline-tools/latest" /tmp/cmdline-tools /tmp/cmdline-tools.zip
             curl -fsSL --retry 3 --retry-delay 2 "$ANDROID_CMDLINE_TOOLS_ZIP" -o /tmp/cmdline-tools.zip
-            ls -la /tmp/cmdline-tools.zip
             mkdir -p /tmp/cmdline-tools
             unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-tools
             mv /tmp/cmdline-tools/cmdline-tools "$SDK_ROOT/cmdline-tools/latest"
@@ -96,7 +98,6 @@ jobs:
             "platforms;${ANDROID_SDK_PLATFORM}" \
             "build-tools;${ANDROID_BUILD_TOOLS}"
 
-          ls -la "$SDK_ROOT"
           ls -la "$SDK_ROOT/platforms"
           ls -la "$SDK_ROOT/build-tools"
 
@@ -112,33 +113,107 @@ jobs:
 
       - name: Install npm dependencies
         shell: bash
-        run: npm install --no-audit --no-fund
+        run: |
+          set -euo pipefail
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
 
-        name: Assemble web assets into www
+      # Все файлы проекта попадают в www целиком — без белых списков.
+      # Исключаются только каталоги сборки/инструментов и метаданные npm/Capacitor.
+      - name: Assemble web assets into www (все файлы проекта)
         shell: bash
         run: |
           set -euo pipefail
+
           rm -rf www
           mkdir -p www
-          for src in *.html *.css *.js; do
-            if [ -f "$src" ]; then
-              cp -f "$src" www/
-            fi
-          done
-          for dir in assets public icons; do
-            if [ -d "$dir" ]; then
-              cp -rf "$dir/." www/
-            fi
-          done
-          echo "--- www ---"
-          ls -la www
 
-      
+          tar -cf - \
+            --exclude='./www' \
+            --exclude='./node_modules' \
+            --exclude='./.git' \
+            --exclude='./.github' \
+            --exclude='./android' \
+            --exclude='./dist' \
+            --exclude='./out' \
+            --exclude='./.idea' \
+            --exclude='./.vscode' \
+            . | tar -xf - -C www
+
+          # метаданные сборки в веб-корне не нужны приложению
+          rm -f www/package.json www/package-lock.json www/capacitor.config.json \
+                www/capacitor.config.ts www/.gitignore www/.gitattributes
+
+          echo "--- содержимое www ---"
+          find www -maxdepth 2 -type f | sort
+          echo "--- размер www ---"
+          du -sh www
+
+          # 1. Каждый .js/.html/.css из корня обязан оказаться в www
+          missing=0
+          for f in *.js *.html *.css; do
+            [ -e "$f" ] || continue
+            if [ ! -f "www/$f" ]; then
+              echo "::error::файл $f не попал в www"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+
+          # 2. Каждый относительный импорт внутри www должен разрешаться
+          node - <<'NODE'
+          const fs = require('fs');
+          const path = require('path');
+
+          const root = 'www';
+          const entries = fs.readdirSync(root).filter((name) => name.endsWith('.js'));
+          const pattern = /(?:from|import)\s*\(?\s*['"](\.[^'"]+)['"]/g;
+          let broken = 0;
+
+          for (const file of entries) {
+            const source = fs.readFileSync(path.join(root, file), 'utf8');
+            let match;
+            while ((match = pattern.exec(source)) !== null) {
+              const target = path.normalize(path.join(root, match[1]));
+              if (!fs.existsSync(target)) {
+                console.log('::error file=' + file + '::не найден импорт ' + match[1]);
+                broken = 1;
+              }
+            }
+          }
+
+          if (broken) {
+            console.error('Обнаружены неразрешённые импорты — сборка остановлена.');
+            process.exit(1);
+          }
+          console.log('Модулей проверено: ' + entries.length + ' — все импорты разрешаются.');
+          NODE
+
+          # 3. Точка входа должна ссылаться на существующий модуль
+          if [ -f www/index.html ]; then
+            entry=$(grep -oE 'src="[^"]+\.js"' www/index.html | head -n 1 | sed -E 's/src="([^"]+)"/\1/')
+            if [ -n "${entry}" ]; then
+              if [ ! -f "www/${entry}" ]; then
+                echo "::error::index.html ссылается на отсутствующий ${entry}"
+                exit 1
+              fi
+              echo "Точка входа: ${entry} — на месте"
+            fi
+          else
+            echo "::error::index.html отсутствует в www"
+            exit 1
+          fi
 
       - name: Add or sync Android platform
         shell: bash
         run: |
           set -euo pipefail
+
           npx cap add android || npx cap sync android
           npx cap sync android
 
@@ -153,6 +228,9 @@ jobs:
           grep -q '^android.useAndroidX' android/gradle.properties 2>/dev/null \
             || printf 'android.useAndroidX=true\n' >> android/gradle.properties
           cat android/gradle.properties
+
+          echo "--- веб-файлы внутри Android-проекта ---"
+          find android/app/src/main/assets/public -maxdepth 1 -type f | sort || true
 
       - name: Cache Gradle
         uses: actions/cache@v4
@@ -182,13 +260,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           SRC_DIR="android/app/build/outputs/apk/debug"
           ls -la "$SRC_DIR" || true
+
           APK="$(find "$SRC_DIR" -maxdepth 1 -type f -name '*.apk' | head -n 1)"
           if [ -z "$APK" ]; then
             echo "::error::APK не найден в $SRC_DIR"
             exit 1
           fi
+
           mkdir -p dist
           cp -f "$APK" "dist/AILimit-${GITHUB_SHA::7}-debug.apk"
           ls -la dist

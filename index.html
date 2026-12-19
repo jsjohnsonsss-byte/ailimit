@@ -17,7 +17,6 @@
 
 <div id="app" class="app">
 
-  <!-- ======================= ВЕРХНЯЯ ШАПКА ======================= -->
   <header class="app-header" id="app-header">
     <button type="button" class="icon-btn" id="btn-menu" aria-label="Открыть меню" aria-controls="drawer" aria-expanded="false">☰</button>
     <div class="header-title">
@@ -30,17 +29,15 @@
     <button type="button" class="icon-btn" id="btn-pages" aria-label="Открыть GitHub Pages">🌐</button>
   </header>
 
-  <!-- ======================= ОСНОВНАЯ ОБЛАСТЬ ======================= -->
   <main class="viewport" id="viewport">
 
-    <!-- ---------- ПАНЕЛЬ: ЧАТ ---------- -->
     <section class="panel" id="panel-chat" data-panel="chat" aria-label="Чат">
       <div class="chat-feed" id="chat-feed" role="log" aria-live="polite" aria-relevant="additions text">
         <div class="chat-empty" id="chat-empty">
           <div class="chat-empty__badge">AILimit</div>
           <h2 class="chat-empty__title">Готов к работе</h2>
           <p class="chat-empty__text">
-            Выбери проект, опиши задачу — ассистент сам прочитает файлы, предложит патч
+            Выбери проект, опиши задачу — ассистент прочитает нужные файлы, предложит патч
             и закоммитит изменения напрямую через GitHub API.
           </p>
           <div class="chat-empty__hints">
@@ -52,6 +49,13 @@
       </div>
 
       <form class="composer" id="composer" autocomplete="off" novalidate>
+        <div class="tariff-strip" id="tariff-strip" role="group" aria-label="Тариф модели"></div>
+        <div class="preflight" id="preflight">
+          <span class="preflight__line" id="preflight-line"></span>
+          <button type="button" class="preflight__suggest" id="btn-downgrade" hidden></button>
+        </div>
+        <p class="budget-line" id="budget-line"></p>
+
         <div class="composer-input-wrap">
           <label class="sr-only" for="prompt-input">Сообщение ассистенту</label>
           <textarea
@@ -65,25 +69,22 @@
         </div>
 
         <div class="composer-controls" id="composer-controls">
-          <div class="mode-switch" id="mode-switch" role="group" aria-label="Режим модели">
-            <button type="button" class="mode-btn is-active" data-mode="economy" aria-pressed="true">Эконом</button>
-            <button type="button" class="mode-btn" data-mode="master" aria-pressed="false">Мастер</button>
-          </div>
+          <button type="button" class="improve-btn" id="btn-improve" aria-label="Улучшить ТЗ">Улучшить ТЗ ✨</button>
+          <button type="button" class="ctrl-btn" id="btn-improve-undo" aria-label="Вернуть исходный текст" hidden>↩</button>
           <button type="button" class="ctrl-btn" id="btn-files" aria-label="Прикрепить файлы проекта">+ Файлы</button>
-          <span class="token-counter" id="token-counter" title="Оценка токенов контекста">0</span>
+          <span class="token-counter" id="token-counter" title="Оценка токенов запроса">0</span>
           <button type="submit" class="send-btn" id="btn-send">Отправить</button>
           <button type="button" class="send-btn send-btn--stop" id="btn-stop" hidden>Стоп</button>
         </div>
       </form>
     </section>
 
-    <!-- ---------- ПАНЕЛЬ: ФАЙЛЫ ---------- -->
     <section class="panel" id="panel-files" data-panel="files" aria-label="Файлы проекта" hidden>
       <div class="panel-head">
         <h2 class="panel-title">Файлы</h2>
         <div class="panel-actions">
-          <button type="button" class="ghost-btn" id="btn-files-refresh">Обновить</button>
-          <button type="button" class="ghost-btn" id="btn-files-new">+ Файл</button>
+          <button type="button" class="ghost-btn" id="btn-files-refresh">Sync</button>
+          <button type="button" class="ghost-btn" id="btn-files-new">+ Новый файл</button>
         </div>
       </div>
       <div class="panel-body">
@@ -92,11 +93,11 @@
       </div>
     </section>
 
-    <!-- ---------- ПАНЕЛЬ: КЛЮЧИ ---------- -->
     <section class="panel" id="panel-keys" data-panel="keys" aria-label="Ключи и шлюзы" hidden>
       <div class="panel-head">
         <h2 class="panel-title">Ключи</h2>
         <div class="panel-actions">
+          <button type="button" class="ghost-btn" id="btn-economy">⚙ Экономика</button>
           <button type="button" class="ghost-btn" id="btn-key-new">+ Ключ</button>
         </div>
       </div>
@@ -106,7 +107,6 @@
       </div>
     </section>
 
-    <!-- ---------- ПАНЕЛЬ: ПРОЕКТЫ ---------- -->
     <section class="panel" id="panel-projects" data-panel="projects" aria-label="Проекты" hidden>
       <div class="panel-head">
         <h2 class="panel-title">Проекты</h2>
@@ -122,7 +122,6 @@
 
   </main>
 
-  <!-- ======================= НИЖНЯЯ НАВИГАЦИЯ ======================= -->
   <nav class="bottom-nav" id="bottom-nav" aria-label="Основная навигация">
     <button type="button" class="tab is-active" data-tab="chat" id="tab-chat" aria-current="page">
       <span class="tab-ico" aria-hidden="true">💬</span>
@@ -144,7 +143,6 @@
 
 </div>
 
-<!-- ======================= ВЫДВИЖНОЕ МЕНЮ ======================= -->
 <div class="drawer-backdrop" id="drawer-backdrop" data-close-drawer hidden></div>
 <aside class="drawer" id="drawer" aria-label="Боковое меню" aria-hidden="true">
   <div class="drawer-head">
@@ -168,7 +166,7 @@
       <span class="drawer-ico" aria-hidden="true">💾</span>
       <span>Бэкап</span>
     </button>
-        <button type="button" class="drawer-item" id="btn-curator">
+    <button type="button" class="drawer-item" id="btn-curator">
       <span class="drawer-ico" aria-hidden="true">🧭</span>
       <span>Куратор старта</span>
     </button>
@@ -180,11 +178,10 @@
 
   <div class="drawer-foot">
     <span id="drawer-project-label">проект не выбран</span>
-    <span class="drawer-ver">v1.0.0</span>
+    <span class="drawer-ver">v1.1.0</span>
   </div>
 </aside>
 
-<!-- ======================= ПОЛНОЭКРАННЫЙ ВВОД ======================= -->
 <section class="fs-editor" id="fullscreen-editor" aria-label="Полноэкранный ввод" hidden>
   <header class="fs-head">
     <button type="button" class="icon-btn" id="btn-fs-close" aria-label="Свернуть">⤡</button>
@@ -202,7 +199,6 @@
   </footer>
 </section>
 
-<!-- ======================= МОДАЛЬНЫЕ ОКНА ======================= -->
 <div class="modal-host" id="modal-host" hidden>
   <div class="modal-backdrop" id="modal-backdrop" data-close-modal></div>
   <div class="modal-sheet" role="dialog" aria-modal="true" aria-labelledby="modal-title">
@@ -215,7 +211,6 @@
   </div>
 </div>
 
-<!-- ======================= ТОСТЫ ======================= -->
 <div class="toast-host" id="toast-host" role="status" aria-live="polite"></div>
 
 <noscript>

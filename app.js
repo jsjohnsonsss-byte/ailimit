@@ -1,6 +1,5 @@
 /* =========================================================================
- * app.js — главный контроллер AILimit
- *  Связывает index.html, chat-ui.js, sessions.js, modals.js, onboarding.js
+ * app.js — главный контроллер AILimit (тарифы, прогноз, диагностика)
  * ========================================================================= */
 
 import {
@@ -8,25 +7,34 @@ import {
   listKeys, listMessages, listProjects, listSnapshots, openDB, saveKey, saveProject,
   updateMessage, updateSession,
 } from './db.js';
-import { AbortedError, estimateTokens, ping, resolveConnection, runAssistant } from './ai.js';
+import {
+  AbortedError, continueFileTail, estimateTokens, ping, resolveConnection, runAssistant,
+} from './ai.js';
 import { GitHubClient } from './github.js';
-import { commitMessage, evaluateChanges, parseAiResponse } from './parser.js';
+import {
+  commitMessage, evaluateChanges, mergeTail, needsTail, parseAiResponse,
+} from './parser.js';
 import { redactSecrets } from './net.js';
+import {
+  budgetLine, costRub, formatMoney, normalizeTariff, preflight, recordSpend, tariff,
+} from './economy.js';
+import { diagnoseFailure, improvePrompt, splitIntoTwoSteps } from './advisor.js';
 import { mountChatUI } from './chat-ui.js';
 import { mountSessions } from './sessions.js';
-import { confirmDialog, mountModals, openFilesPicker, openModal } from './modals.js';
+import {
+  confirmDialog, mountModals, openEconomySettings, openFileCreate, openFilesPicker,
+  openMemorySheet, openModal,
+} from './modals.js';
 import { openCurator } from './onboarding.js';
 
 const $ = (id) => document.getElementById(id);
 const ACTIVE_PROJECT = 'ailimit:active-project';
-const MODEL_KEY = 'ailimit:models:';
-const ECON_DEFAULT = 'deepseek-v4.1-flash-1214';
-const MASTER_DEFAULT = 'claude-sonnet-5.5';
 
 const state = {
-  projectId: '', project: null, gh: null,
+  projectId: '', project: null, gh: null, keyCache: null,
   chat: null, sessions: null, modals: null,
-  controller: null, attached: [], tab: 'chat', mode: 'economy',
+  controller: null, attached: [], tab: 'chat', tariff: 'expert',
+  contextTokens: 0, lastRun: null,
 };
 
 const node = (tag, className, text) => {
@@ -48,7 +56,7 @@ function toast(message, kind) {
   if (!host) return;
   const element = node('div', `toast${kind ? ` toast--${kind}` : ''}`, redactSecrets(message));
   host.appendChild(element);
-  setTimeout(() => element.remove(), 3400);
+  setTimeout(() => element.remove(), 3600);
 }
 
 let bannerShown = false;
@@ -81,25 +89,6 @@ function safe(fn) {
   };
 }
 
-function readModels(keyId, key) {
-  try {
-    const raw = localStorage.getItem(MODEL_KEY + keyId);
-    if (raw) return JSON.parse(raw);
-  } catch (_) { /* noop */ }
-  return { economy: key?.model || '', master: '' };
-}
-
-function rememberModels(keyId, models) {
-  if (!keyId) return;
-  try { localStorage.setItem(MODEL_KEY + keyId, JSON.stringify(models)); } catch (_) { /* noop */ }
-}
-
-function dateStamp() {
-  return new Date().toISOString().slice(0, 10);
-}
-
-/* ---------------------------------------------------------------- Drawer */
-
 function openDrawer() {
   const drawer = $('drawer');
   const backdrop = $('drawer-backdrop');
@@ -124,8 +113,6 @@ function closeDrawer() {
   }, 220);
 }
 
-/* ---------------------------------------------------------------- вкладки */
-
 function switchTab(name) {
   state.tab = name;
   document.querySelectorAll('.panel').forEach((panel) => {
@@ -145,8 +132,6 @@ function switchTab(name) {
   if (name === 'projects') safe(renderProjects)();
 }
 
-/* ---------------------------------------------------------------- шапка */
-
 function updateHeader() {
   const projectName = state.project?.name || 'AILimit';
   const session = state.sessions?.getActiveSession?.() || null;
@@ -160,7 +145,10 @@ function updateHeader() {
   if (dot) dot.hidden = true;
 }
 
-/* ---------------------------------------------------------------- GitHub */
+function refreshBudget() {
+  if (!state.chat) return;
+  state.chat.setBudget(state.project ? budgetLine(state.project) : '');
+}
 
 async function ensureClient(force = false) {
   if (state.gh && !force) return state.gh;
@@ -182,12 +170,23 @@ async function activateProject(projectId) {
   state.project = project;
   state.projectId = project.id;
   state.attached = [];
+  state.contextTokens = 0;
   try { localStorage.setItem(ACTIVE_PROJECT, project.id); } catch (_) { /* noop */ }
   try { state.gh = await GitHubClient.fromProject(project.id); } catch (_) { state.gh = null; }
+  try { state.keyCache = project.keyId ? await getKey(project.keyId) : null; } catch (_) { state.keyCache = null; }
+
+  if (state.gh) {
+    try {
+      const architecture = (await state.gh.readFile('ARCHITECTURE.md')) || '';
+      state.contextTokens = Math.min(24000, estimateTokens(architecture) + 900);
+    } catch (_) { state.contextTokens = 900; }
+  }
+
   await state.sessions.refresh(project.id);
   const session = await state.sessions.ensureSession(project.id);
   await loadSession(session);
   updateHeader();
+  refreshBudget();
   if (state.tab === 'files') safe(renderFiles)();
   if (state.tab === 'projects') safe(renderProjects)();
   return project;
@@ -203,7 +202,7 @@ async function loadSession(session) {
   state.chat.setSession(session.id);
   const messages = await listMessages(session.id);
   state.chat.render(messages);
-  if (session.mode) state.chat.setMode(session.mode);
+  if (session.mode) state.chat.setTariff(normalizeTariff(session.mode));
 }
 
 async function handleSessionChange(event) {
@@ -212,6 +211,19 @@ async function handleSessionChange(event) {
   const session = state.sessions.getActiveSession() || event.session || null;
   await loadSession(session);
   updateHeader();
+}
+
+/* ---------------------------------------------------------------- прогноз */
+
+function computePreflight({ text = '', tariffId = state.tariff } = {}) {
+  const cfg = tariff(tariffId);
+  const inputTokens = estimateTokens(text) + state.contextTokens;
+  return preflight({
+    tariffId: cfg.id,
+    inputTokens,
+    files: state.attached.length || cfg.files,
+    project: state.project,
+  });
 }
 
 /* ---------------------------------------------------------------- чат */
@@ -224,11 +236,13 @@ async function handleSend({ text, mode }) {
   const session = state.sessions.getActiveSession() || await state.sessions.ensureSession(state.projectId);
   if (!session) { toast('Не удалось создать ветку чата', 'error'); return; }
 
+  const tariffId = normalizeTariff(mode || state.tariff);
   state.chat.setBusy(true);
   state.chat.showStage('Проверяю доступ к репозиторию…');
   const userMessage = await addMessage(session.id, { role: 'user', content: text });
   state.chat.appendMessage(userMessage);
   state.controller = new AbortController();
+  const estimate = computePreflight({ text, tariffId });
 
   try {
     const client = await ensureClient();
@@ -243,7 +257,7 @@ async function handleSend({ text, mode }) {
     const result = await runAssistant({
       project,
       key,
-      mode: mode || state.mode,
+      mode: tariffId,
       userMessage: text,
       history,
       architecture,
@@ -255,7 +269,10 @@ async function handleSend({ text, mode }) {
       onStage: (stage) => state.chat.showStage(stage.message || 'Работаю…'),
     });
 
-    const parsed = parseAiResponse(result.answer.content);
+    state.contextTokens = Math.min(30000, result.promptTokens || state.contextTokens);
+    const parsed = parseAiResponse(result.answer.content, { finishReason: result.finishReason });
+    state.lastRun = { userMessage: text, files: parsed.files.map((file) => file.path), tariffId };
+
     const previous = {};
     for (const file of parsed.files) {
       previous[file.path] = (await client.readFile(file.path)) ?? '';
@@ -268,6 +285,9 @@ async function handleSend({ text, mode }) {
       summary: parsed.summary,
       router: result.router?.files || [],
       truncated: parsed.truncated,
+      finishReason: result.finishReason,
+      truncatedPath: parsed.truncatedFile?.path || '',
+      tariffId,
       guard: {
         level: guard.level,
         presetLabel: `Diff Guard · ${guard.preset}`,
@@ -294,10 +314,22 @@ async function handleSend({ text, mode }) {
     });
     state.chat.hideStage();
     state.chat.appendMessage(assistant);
-
-    if (parsed.truncated) toast('Ответ оборван по лимиту токенов', 'error');
-    if (!parsed.files.length) toast('Модель не вернула файлов — коммитить нечего', 'error');
     state.chat.setTokenCount(result.usage?.total_tokens || 0);
+
+    const usage = result.usage || {};
+    const spent = costRub({
+      model: result.model,
+      inputTokens: usage.prompt_tokens || result.promptTokens || estimate.inputTokens,
+      outputTokens: usage.completion_tokens || estimateTokens(result.answer.content),
+    });
+    state.project = await recordSpend(state.projectId, { rub: spent, kind: 'step' }) || state.project;
+    refreshBudget();
+
+    if (!parsed.files.length) {
+      await runDiagnosis({ kind: 'empty-files', userMessage: text, snippet: result.answer.content, messageId: assistant.id });
+    } else if (parsed.truncated && needsTail(parsed)) {
+      await runDiagnosis({ kind: 'truncated', userMessage: text, snippet: result.answer.content, messageId: assistant.id });
+    }
     updateHeader();
   } catch (error) {
     state.chat.hideStage();
@@ -308,7 +340,9 @@ async function handleSend({ text, mode }) {
         role: 'assistant', content: redactSecrets(error?.message || 'Ошибка запроса'), error: true,
       });
       state.chat.appendMessage(failed);
-      toast(error?.message || 'Ошибка запроса', 'error');
+      await runDiagnosis({
+        kind: 'network', detail: error?.message || '', userMessage: text, messageId: failed.id,
+      });
     }
   } finally {
     state.chat.setBusy(false);
@@ -351,22 +385,152 @@ async function handleRepeat(message) {
   if (!source) { toast('Нет исходного запроса для повтора', 'error'); return; }
   const remaining = await truncateFrom(session.id, source.id);
   state.chat.render(remaining);
-  await handleSend({ text: source.content, mode: state.chat.getMode() });
+  await handleSend({ text: source.content, mode: state.chat.getTariff() });
 }
+
+/* ---------------------------------------------------------------- диагностика */
+
+async function runDiagnosis({ kind, detail = '', userMessage = '', snippet = '', messageId = null }) {
+  const session = state.sessions.getActiveSession();
+  if (!session || !state.project) return null;
+  state.chat.showStage('Разбираю причину сбоя…');
+  try {
+    const key = state.keyCache || (state.project.keyId ? await getKey(state.project.keyId) : null);
+    let architecture = '';
+    if (state.gh) {
+      try { architecture = (await state.gh.readFile('ARCHITECTURE.md')) || ''; } catch (_) { architecture = ''; }
+    }
+    const result = await diagnoseFailure({
+      project: state.project, key, kind, detail, userMessage, snippet, architecture,
+    });
+    const message = await addMessage(session.id, {
+      role: 'system',
+      content: result.title,
+      meta: {
+        diagnosis: {
+          kind: result.kind,
+          title: result.title,
+          cause: result.cause,
+          fixes: result.fixes,
+          via: result.via,
+        },
+        context: { kind, userMessage, messageId },
+      },
+    });
+    state.chat.hideStage();
+    state.chat.appendMessage(message);
+    if (result.via === 'ai') {
+      state.project = await recordSpend(state.projectId, { rub: 0.4, kind: 'fix' }) || state.project;
+      refreshBudget();
+    }
+    return message;
+  } finally {
+    state.chat.hideStage();
+  }
+}
+
+async function handleDiagnose({ kind = 'empty-answer', message = null }) {
+  const context = message?.meta?.context || {};
+  await runDiagnosis({
+    kind,
+    userMessage: context.userMessage || '',
+    snippet: message?.content || '',
+    messageId: context.messageId || message?.id || null,
+  });
+}
+
+async function continueTail(message) {
+  const session = state.sessions.getActiveSession();
+  const project = state.project;
+  if (!session || !project) throw new Error('Нет активного проекта');
+  const record = (await getMessage(message.id)) || message;
+  const parsed = parseAiResponse(record.content, { finishReason: record.meta?.finishReason });
+  const file = parsed.truncatedFile;
+  if (!file?.path) throw new Error('В ответе нет оборванного файла');
+
+  const key = state.keyCache || (state.project.keyId ? await getKey(project.keyId) : null);
+  if (!key) throw new Error('AI-ключ не выбран');
+  const connection = resolveConnection(project, key, { mode: normalizeTariff(record.meta?.tariffId || state.tariff) });
+  const architecture = state.gh ? (await state.gh.readFile('ARCHITECTURE.md')) || '' : '';
+
+  state.chat.showStage(`Дописываю ${file.path}…`);
+  try {
+    const result = await continueFileTail({
+      connection,
+      path: file.path,
+      partialContent: file.content,
+      userMessage: state.lastRun?.userMessage || '',
+      architecture,
+    });
+    if (!result.ok) throw new Error(result.error || 'Не удалось дописать файл');
+    const merged = mergeTail(file, result.tail);
+    const updated = await updateMessage(record.id, {
+      meta: { ...(record.meta || {}), tailFix: { path: merged.path, content: merged.content } },
+    });
+    state.chat.updateMessage(updated);
+    state.project = await recordSpend(state.projectId, { rub: 0.3, kind: 'fix' }) || state.project;
+    refreshBudget();
+    toast(`Хвост ${file.path} дописан`, 'ok');
+  } finally {
+    state.chat.hideStage();
+  }
+}
+
+async function handleFix({ action, message }) {
+  const context = message?.meta?.context || {};
+  if (action === 'continue') {
+    await continueTail(message);
+    return;
+  }
+  if (action === 'split') {
+    switchTab('chat');
+    state.chat.setInput(splitIntoTwoSteps(context.userMessage || '', state.lastRun?.files || []));
+    toast('Задача разбита на 2 шага', 'ok');
+    return;
+  }
+  if (action === 'upgrade') {
+    state.chat.setTariff('expert');
+    if (context.userMessage) await handleSend({ text: context.userMessage, mode: 'expert' });
+    else toast('Тариф переключён на Знаток', 'ok');
+    return;
+  }
+  if (action === 'memory') {
+    await openMemorySheet({
+      projectId: state.projectId,
+      client: state.gh,
+      project: state.project,
+      key: state.keyCache,
+      toast,
+      onUsePrompt: (text) => { switchTab('chat'); state.chat.setInput(text); },
+      onSaved: () => safe(renderFiles)(),
+    });
+    return;
+  }
+  if (action === 'retry') {
+    if (context.userMessage) await handleSend({ text: context.userMessage, mode: state.chat.getTariff() });
+    else toast('Нет исходного запроса для повтора', 'error');
+  }
+}
+
+/* ---------------------------------------------------------------- применение */
 
 async function handleApply(message) {
   const project = state.project;
   if (!project) throw new Error('Проект не выбран');
   const client = await ensureClient();
   const record = (await getMessage(message.id)) || message;
-  const parsed = parseAiResponse(record.content);
+  const parsed = parseAiResponse(record.content, { finishReason: record.meta?.finishReason });
   if (!parsed.files.length) throw new Error('В ответе нет файлов для коммита');
 
-  const files = parsed.files.map((file) => ({ path: file.path, content: file.content }));
+  const tailFix = record.meta?.tailFix;
+  const files = parsed.files.map((file) => ({
+    path: file.path,
+    content: tailFix && tailFix.path === file.path ? tailFix.content : file.content,
+  }));
   if (parsed.architecture) files.push({ path: 'ARCHITECTURE.md', content: parsed.architecture });
   if (parsed.devlog) {
     const current = (await client.readFile('DEVLOG.md')) || '';
-    files.push({ path: 'DEVLOG.md', content: `${current.trimEnd()}\n- ${dateStamp()} · ${parsed.devlog}\n` });
+    files.push({ path: 'DEVLOG.md', content: `${current.trimEnd()}\n- ${new Date().toISOString().slice(0, 10)} · ${parsed.devlog}\n` });
   }
 
   const result = await client.commitFiles(files, {
@@ -421,7 +585,11 @@ async function handleRollback(message) {
     branch: project.branch,
     reason: 'rollback',
   });
-  const meta = { ...(record.meta || {}), status: 'rejected', rollback: { sha: result.commitSha, url: result.commitUrl, files: result.files } };
+  const meta = {
+    ...(record.meta || {}),
+    status: 'rejected',
+    rollback: { sha: result.commitSha, url: result.commitUrl, files: result.files },
+  };
   const updated = await updateMessage(record.id, { meta });
   state.chat.updateMessage(updated);
   toast(`Откат применён: ${result.files.length} файл(ов)`, 'ok');
@@ -437,8 +605,32 @@ async function handleFilesPicker() {
     onConfirm: (paths) => {
       state.attached = Array.isArray(paths) ? paths : [];
       toast(`Прикреплено файлов: ${state.attached.length}`, 'ok');
+      state.chat.refreshPreflight();
     },
   });
+}
+
+async function handleImprove(text) {
+  const project = state.project;
+  if (!project) { toast('Сначала выберите проект', 'error'); return { improved: '', error: 'Нет проекта' }; }
+  const key = state.keyCache || (project.keyId ? await getKey(project.keyId) : null);
+  let architecture = '';
+  let devlog = '';
+  if (state.gh) {
+    try { architecture = (await state.gh.readFile('ARCHITECTURE.md')) || ''; } catch (_) { architecture = ''; }
+    try { devlog = (await state.gh.readFile('DEVLOG.md')) || ''; } catch (_) { devlog = ''; }
+  }
+  state.chat.showStage('Улучшаю ТЗ…');
+  try {
+    const result = await improvePrompt({ project, key, text, architecture, devlog });
+    if (result.via === 'ai') {
+      state.project = await recordSpend(state.projectId, { rub: 0.2, kind: 'fix' }) || state.project;
+      refreshBudget();
+    }
+    return result;
+  } finally {
+    state.chat.hideStage();
+  }
 }
 
 /* ---------------------------------------------------------------- ключи */
@@ -460,7 +652,7 @@ async function renderKeys() {
     main.appendChild(node('span', 'list-item__sub', [
       key.type === 'github' ? 'GitHub' : 'AI',
       key.type === 'github' ? (key.baseUrl || 'api.github.com') : (key.provider || 'custom'),
-      key.type === 'github' ? '' : (key.model || 'модель не задана'),
+      key.type === 'github' ? '' : (key.model || 'модель из пресета'),
     ].filter(Boolean).join(' · ')));
     row.appendChild(main);
 
@@ -472,7 +664,7 @@ async function renderKeys() {
           toast(access.canRead ? 'Токен валиден' : access.message, access.canRead ? 'ok' : 'error');
           return;
         }
-        const connection = { ...resolveConnection({ meta: { models: readModels(key.id, key) } }, key, { mode: 'economy' }) };
+        const connection = resolveConnection({ meta: {} }, key, { mode: 'economy' });
         const result = await ping({ connection, model: connection.model });
         toast(result.ok ? `Связь есть · ${result.model}` : result.error, result.ok ? 'ok' : 'error');
       } catch (error) { report(error); }
@@ -480,12 +672,15 @@ async function renderKeys() {
     row.appendChild(button('ctrl-btn', 'Изменить', () => safe(openKeyEditor)(key)));
     row.appendChild(button('icon-btn', '🗑', async () => {
       const ok = await confirmDialog({
-        title: 'Удалить ключ', message: 'Ключ исчезнет из пула, а проекты, которые его использовали, потребуют новый.',
-        confirmLabel: 'Удалить', danger: true,
+        title: 'Удалить ключ',
+        message: 'Ключ исчезнет из пула, а проекты, которые его использовали, потребуют новый.',
+        confirmLabel: 'Удалить',
+        danger: true,
       });
       if (!ok) return;
       await deleteKey(key.id);
       state.gh = null;
+      state.keyCache = null;
       await renderKeys();
       await renderProjects();
     }));
@@ -495,15 +690,13 @@ async function renderKeys() {
 
 async function openKeyEditor(existing) {
   const record = existing?.id ? await getKey(existing.id) : existing || null;
-  const models = readModels(record?.id, record);
   const form = {
     type: record?.type === 'github' ? 'github' : 'ai',
     label: record?.label || '',
     value: record?.value || '',
     provider: record?.provider || 'aitunnel',
     baseUrl: record?.baseUrl || 'https://api.aitunnel.ru/v1',
-    economy: models.economy || record?.model || ECON_DEFAULT,
-    master: models.master || MASTER_DEFAULT,
+    model: record?.model || '',
   };
 
   openModal({
@@ -527,7 +720,7 @@ async function openKeyEditor(existing) {
       const valueInput = node('input');
       valueInput.type = 'password';
       valueInput.value = form.value;
-      valueInput.placeholder = form.type === 'github' ? 'ghp_... / github_pat_...' : 'sk-...';
+      valueInput.placeholder = 'sk-... / ghp_... / github_pat_...';
       valueInput.addEventListener('input', () => { form.value = valueInput.value; });
 
       const providerSelect = node('select');
@@ -544,20 +737,17 @@ async function openKeyEditor(existing) {
       baseInput.value = form.baseUrl;
       baseInput.addEventListener('input', () => { form.baseUrl = baseInput.value; });
 
-      const econInput = node('input');
-      econInput.type = 'text';
-      econInput.value = form.economy;
-      econInput.addEventListener('input', () => { form.economy = econInput.value; });
+      const modelInput = node('input');
+      modelInput.type = 'text';
+      modelInput.value = form.model;
+      modelInput.placeholder = 'deepseek-v4.1-flash-1017';
+      modelInput.addEventListener('input', () => { form.model = modelInput.value; });
 
-      const masterInput = node('input');
-      masterInput.type = 'text';
-      masterInput.value = form.master;
-      masterInput.addEventListener('input', () => { form.master = masterInput.value; });
-
-      const group = (labelText, control) => {
+      const group = (labelText, control, hint) => {
         const wrap = node('div', 'field');
         wrap.appendChild(node('label', '', labelText));
         wrap.appendChild(control);
+        if (hint) wrap.appendChild(node('p', 'field__hint', hint));
         return wrap;
       };
 
@@ -567,11 +757,10 @@ async function openKeyEditor(existing) {
         group('Значение', valueInput),
         group('Провайдер (для AI)', providerSelect),
         group('Base URL (для AI)', baseInput),
-        group('Модель «Эконом»', econInput),
-        group('Модель «Мастер»', masterInput),
+        group('Модель «Эконом» по умолчанию', modelInput, 'Модели остальных тарифов задаются в «Экономике».'),
       );
 
-      const test = button('ctrl-btn', 'Проверить связь', async () => {
+      body.appendChild(button('ctrl-btn', 'Проверить связь', async () => {
         try {
           if (!form.value.trim()) throw new Error('Вставьте ключ');
           if (form.type === 'github') {
@@ -580,16 +769,15 @@ async function openKeyEditor(existing) {
             toast(access.canRead ? 'Токен валиден' : access.message, access.canRead ? 'ok' : 'error');
             return;
           }
-          const connection = { ...resolveConnection(
-            { meta: { models: { economy: form.economy, master: form.master } } },
-            { provider: form.provider, baseUrl: form.baseUrl, value: form.value, model: form.economy },
+          const connection = resolveConnection(
+            { meta: {} },
+            { provider: form.provider, baseUrl: form.baseUrl, value: form.value, model: form.model },
             { mode: 'economy' },
-          ) };
+          );
           const result = await ping({ connection, model: connection.model });
           toast(result.ok ? `Связь есть · ${result.model}` : result.error, result.ok ? 'ok' : 'error');
         } catch (error) { report(error); }
-      });
-      body.appendChild(test);
+      }));
     },
     actions: [
       { id: 'cancel', label: 'Отмена', kind: 'ghost' },
@@ -605,11 +793,11 @@ async function openKeyEditor(existing) {
             provider: form.type === 'github' ? 'github' : form.provider,
             label: form.label.trim() || (form.type === 'github' ? 'GitHub-токен' : 'AI-ключ'),
             baseUrl: form.type === 'github' ? 'https://api.github.com' : form.baseUrl.trim(),
-            model: form.type === 'github' ? '' : form.economy.trim(),
+            model: form.type === 'github' ? '' : form.model.trim(),
             value: form.value.trim(),
             note: '',
           });
-          if (form.type === 'ai') rememberModels(saved.id, { economy: form.economy.trim(), master: form.master.trim() });
+          state.keyCache = state.project?.keyId === saved.id ? saved : state.keyCache;
           state.gh = state.project?.ghKeyId === saved.id ? null : state.gh;
           await renderKeys();
         },
@@ -651,7 +839,8 @@ async function renderProjects() {
       const ok = await confirmDialog({
         title: 'Удалить проект',
         message: `Удалить профиль ${project.owner}/${project.repo} вместе с ветками чатов и снапшотами? Репозиторий на GitHub останется.`,
-        confirmLabel: 'Удалить', danger: true,
+        confirmLabel: 'Удалить',
+        danger: true,
       });
       if (!ok) return;
       await deleteProject(project.id);
@@ -659,9 +848,10 @@ async function renderProjects() {
         state.projectId = '';
         state.project = null;
         state.gh = null;
+        state.keyCache = null;
         const rest = await listProjects();
         if (rest.length) await activateProject(rest[0].id);
-        else { state.chat.render([]); state.chat.setSession(''); updateHeader(); }
+        else { state.chat.render([]); state.chat.setSession(''); refreshBudget(); updateHeader(); }
       }
       await renderProjects();
     })()));
@@ -748,7 +938,7 @@ async function openProjectEditor(existing) {
         group('Owner', ownerInput, 'Никнейм из github.com/никнейм/репозиторий'),
         group('Репозиторий', repoInput),
         group('Ветка', branchInput),
-        group('AI-ключ', aiSelect, 'Модели берутся из сохранённого профиля ключа.'),
+        group('AI-ключ', aiSelect, 'Модели 4 тарифов настраиваются в «Экономике».'),
         group('GitHub-токен', ghSelect),
         group('Строгость правил', presetSelect),
       );
@@ -761,7 +951,6 @@ async function openProjectEditor(existing) {
         kind: 'primary',
         onClick: async () => {
           if (!form.owner || !form.repo) throw new Error('Заполните owner и репозиторий');
-          const aiKey = aiKeys.find((key) => key.id === form.keyId);
           const saved = await saveProject({
             id: project?.id,
             name: `${form.owner}/${form.repo}`,
@@ -772,7 +961,7 @@ async function openProjectEditor(existing) {
             ghKeyId: form.ghKeyId,
             preset: form.preset,
             pagesUrl: `https://${form.owner}.github.io/${form.repo}/`,
-            meta: { ...(project?.meta || {}), models: readModels(form.keyId, aiKey) },
+            meta: { ...(project?.meta || {}) },
           });
           state.gh = null;
           await renderProjects();
@@ -798,7 +987,9 @@ async function renderFiles() {
   }
   list.replaceChildren(node('p', 'panel-path', 'Загрузка дерева…'));
   let client = null;
-  try { client = await ensureClient(); } catch (error) {
+  try {
+    client = await ensureClient();
+  } catch (error) {
     list.replaceChildren(node('p', 'panel-path', error?.message || 'GitHub недоступен'));
     return;
   }
@@ -807,7 +998,7 @@ async function renderFiles() {
     if (label) label.textContent = `ветка: ${state.project?.branch || 'main'} · файлов: ${tree.length}`;
     list.replaceChildren();
     if (!tree.length) {
-      list.appendChild(node('p', 'panel-path', 'Репозиторий пуст — запустите Куратор старта.'));
+      list.appendChild(node('p', 'panel-path', 'Репозиторий пуст — запустите Куратор старта или создайте файл.'));
       return;
     }
     tree.slice(0, 400).forEach((entry) => {
@@ -827,7 +1018,9 @@ async function renderFiles() {
 async function openFileEditor(path) {
   const client = await ensureClient();
   let content = '';
-  try { content = (await client.readFile(path)) ?? ''; } catch (error) {
+  try {
+    content = (await client.readFile(path)) ?? '';
+  } catch (error) {
     toast(error?.message || 'Файл не прочитан', 'error');
     return;
   }
@@ -845,7 +1038,6 @@ async function openFileEditor(path) {
       area.style.fontSize = '12.5px';
       wrap.appendChild(area);
       body.appendChild(wrap);
-      body.dataset.editor = 'area';
       body._area = area;
     },
     actions: [
@@ -884,8 +1076,17 @@ function mountUi() {
     onReject: safe(handleReject),
     onRollback: safe(handleRollback),
     onFiles: safe(handleFilesPicker),
-    onModeChange: (mode) => { state.mode = mode; },
+    onTariffChange: (tariffId) => {
+      state.tariff = tariffId;
+      const session = state.sessions?.getActiveSession?.();
+      if (session) updateSession(session.id, { mode: tariffId }).catch(() => {});
+    },
     onOpenLink: (url) => openExternal(url),
+    onImprove: safe(handleImprove),
+    onDowngrade: () => toast('Тариф снижен — прогноз пересчитан', 'ok'),
+    onPreflight: (payload) => computePreflight(payload),
+    onDiagnose: safe(handleDiagnose),
+    onFix: safe(handleFix),
   });
 
   state.sessions = mountSessions({
@@ -898,8 +1099,12 @@ function mountUi() {
   state.modals = mountModals({
     getProjectId: () => state.projectId,
     getClient: () => state.gh,
+    getContext: () => ({ project: state.project, key: state.keyCache }),
     toast,
     onMemorySaved: () => { safe(renderFiles)(); },
+    onFileCreated: () => { safe(renderFiles)(); },
+    onEconomySaved: () => { safe(renderProjects)(); },
+    onUsePrompt: (text) => { switchTab('chat'); state.chat.setInput(text); },
     onImported: () => { safe(afterImport)(); },
   });
 
@@ -922,35 +1127,11 @@ function mountUi() {
   $('btn-key-new')?.addEventListener('click', () => safe(openKeyEditor)(null));
   $('btn-project-new')?.addEventListener('click', () => safe(openProjectEditor)(null));
   $('btn-files-refresh')?.addEventListener('click', () => safe(renderFiles)());
-  $('btn-files-new')?.addEventListener('click', () => safe(async () => {
-    if (!state.projectId) { toast('Сначала выберите проект', 'error'); return; }
-    await openModal({
-      title: 'Новый файл',
-      render(body) {
-        const wrap = node('div', 'field');
-        wrap.appendChild(node('label', '', 'Путь в репозитории'));
-        const input = node('input');
-        input.type = 'text';
-        input.placeholder = 'src/new-module.js';
-        wrap.appendChild(input);
-        body.appendChild(wrap);
-        body._path = input;
-      },
-      actions: [
-        { id: 'cancel', label: 'Отмена', kind: 'ghost' },
-        {
-          id: 'create',
-          label: 'Создать',
-          kind: 'primary',
-          onClick: async ({ body }) => {
-            const path = String(body._path?.value || '').trim();
-            if (!path) throw new Error('Укажите путь файла');
-            await safe(openFileEditor)(path);
-          },
-        },
-      ],
-    });
-  })());
+  $('btn-economy')?.addEventListener('click', () => openEconomySettings({
+    project: state.project,
+    toast,
+    onSaved: () => { safe(renderProjects)(); refreshBudget(); },
+  }));
 
   $('btn-curator')?.addEventListener('click', () => {
     closeDrawer();
@@ -975,6 +1156,7 @@ function mountUi() {
 
 async function afterImport() {
   state.gh = null;
+  state.keyCache = null;
   const projects = await listProjects();
   if (projects.length) await activateProject(projects[0].id);
   await renderKeys();
@@ -1007,6 +1189,7 @@ async function boot() {
     if (target) await activateProject(target.id);
     else {
       updateHeader();
+      refreshBudget();
       state.chat?.render([]);
     }
     await renderProjects();

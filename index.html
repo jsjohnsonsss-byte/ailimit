@@ -1,63 +1,219 @@
 <!DOCTYPE html>
-<html lang="ru">
+<html lang="ru" data-theme="oled">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-    <meta name="theme-color" content="#0B0D12">
-    <title>AILimit - AI Assistant</title>
-    <link rel="stylesheet" href="styles.css">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+  <meta name="theme-color" content="#0B0D12" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="format-detection" content="telephone=no" />
+  <meta name="description" content="AILimit — автономный AI-ассистент разработчика с прямым управлением GitHub API" />
+  <title>AILimit</title>
+  <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-    <div class="app-container">
-        <!-- Header -->
-        <header class="app-header">
-            <button class="header-btn menu-btn">≡</button>
-            <h1 class="app-title">AILimit</h1>
-            <div class="header-right">
-                <button class="header-btn memory-btn">🧠</button>
-                <button class="header-btn project-btn">🌐</button>
-            </div>
-        </header>
 
-        <!-- Chat Area -->
-        <main class="chat-container" id="chatContainer">
-            <div class="chat-welcome">
-                <h2>Добро пожаловать в AILimit</h2>
-                <p>Ваш мобильный AI-ассистент разработчика</p>
-            </div>
-        </main>
+<div id="app" class="app">
 
-        <!-- Input Area -->
-        <div class="input-container">
-            <div class="input-wrapper">
-                <textarea 
-                    id="messageInput" 
-                    placeholder="Введите ваш запрос..." 
-                    rows="1"
-                    maxlength="2000"
-                ></textarea>
-                <button id="sendButton" class="send-btn">➤</button>
-            </div>
-            
-            <!-- Control Panel -->
-            <div class="control-panel" id="controlPanel">
-                <button class="control-btn" data-action="clear">🗑️</button>
-                <button class="control-btn" data-action="branch">🌿</button>
-                <button class="control-btn" data-action="settings">⚙️</button>
-            </div>
-        </div>
+  <!-- ======================= ВЕРХНЯЯ ШАПКА ======================= -->
+  <header class="app-header" id="app-header">
+    <button type="button" class="icon-btn" id="btn-menu" aria-label="Открыть меню" aria-controls="drawer" aria-expanded="false">☰</button>
+    <div class="header-title">
+      <span class="header-project" id="active-project-name">AILimit</span>
+      <span class="header-sep">/</span>
+      <span class="header-branch" id="active-branch-name">новый чат</span>
+      <span class="header-dot" id="dirty-indicator" title="Есть несохранённые изменения" hidden></span>
     </div>
+    <button type="button" class="icon-btn" id="btn-memory" aria-label="Память проекта">🧠</button>
+    <button type="button" class="icon-btn" id="btn-pages" aria-label="Открыть GitHub Pages">🌐</button>
+  </header>
 
-    <!-- Module Imports -->
-    <script type="module" src="db.js"></script>
-    <script type="module" src="net.js"></script>
-    <script type="module" src="github.js"></script>
-    <script type="module" src="ai.js"></script>
-    <script type="module" src="parser.js"></script>
-    <script type="module" src="chat-ui.js"></script>
-    <script type="module" src="sessions.js"></script>
-    <script type="module" src="modals.js"></script>
-    <script type="module" src="onboarding.js"></script>
-    <script type="module" src="app.js"></script>
+  <!-- ======================= ОСНОВНАЯ ОБЛАСТЬ ======================= -->
+  <main class="viewport" id="viewport">
+
+    <!-- ---------- ПАНЕЛЬ: ЧАТ ---------- -->
+    <section class="panel" id="panel-chat" data-panel="chat" aria-label="Чат">
+      <div class="chat-feed" id="chat-feed" role="log" aria-live="polite" aria-relevant="additions text">
+        <div class="chat-empty" id="chat-empty">
+          <div class="chat-empty__badge">AILimit</div>
+          <h2 class="chat-empty__title">Готов к работе</h2>
+          <p class="chat-empty__text">
+            Выбери проект, опиши задачу — ассистент сам прочитает файлы, предложит патч
+            и закоммитит изменения напрямую через GitHub API.
+          </p>
+          <div class="chat-empty__hints">
+            <button type="button" class="hint-chip" data-prompt="Прочитай структуру репозитория и предложи план рефакторинга">Структура репо</button>
+            <button type="button" class="hint-chip" data-prompt="Найди все TODO и FIXME в проекте и сгруппируй по файлам">Найти TODO</button>
+            <button type="button" class="hint-chip" data-prompt="Сгенерируй README для проекта на основе кода">Написать README</button>
+          </div>
+        </div>
+      </div>
+
+      <form class="composer" id="composer" autocomplete="off" novalidate>
+        <div class="composer-input-wrap">
+          <label class="sr-only" for="prompt-input">Сообщение ассистенту</label>
+          <textarea
+            id="prompt-input"
+            class="composer-input"
+            rows="1"
+            enterkeyhint="send"
+            placeholder="Опиши задачу или вставь ТЗ…"
+            spellcheck="false"></textarea>
+          <button type="button" class="expand-btn" id="btn-expand-input" aria-label="Развернуть поле ввода на весь экран">⤢</button>
+        </div>
+
+        <div class="composer-controls" id="composer-controls">
+          <div class="mode-switch" id="mode-switch" role="group" aria-label="Режим модели">
+            <button type="button" class="mode-btn is-active" data-mode="economy" aria-pressed="true">Эконом</button>
+            <button type="button" class="mode-btn" data-mode="master" aria-pressed="false">Мастер</button>
+          </div>
+          <button type="button" class="ctrl-btn" id="btn-files" aria-label="Прикрепить файлы проекта">+ Файлы</button>
+          <span class="token-counter" id="token-counter" title="Оценка токенов контекста">0</span>
+          <button type="submit" class="send-btn" id="btn-send">Отправить</button>
+          <button type="button" class="send-btn send-btn--stop" id="btn-stop" hidden>Стоп</button>
+        </div>
+      </form>
+    </section>
+
+    <!-- ---------- ПАНЕЛЬ: ФАЙЛЫ ---------- -->
+    <section class="panel" id="panel-files" data-panel="files" aria-label="Файлы проекта" hidden>
+      <div class="panel-head">
+        <h2 class="panel-title">Файлы</h2>
+        <div class="panel-actions">
+          <button type="button" class="ghost-btn" id="btn-files-refresh">Обновить</button>
+          <button type="button" class="ghost-btn" id="btn-files-new">+ Файл</button>
+        </div>
+      </div>
+      <div class="panel-body">
+        <p class="panel-path" id="files-branch-label">ветка: —</p>
+        <div class="list" id="files-list"></div>
+      </div>
+    </section>
+
+    <!-- ---------- ПАНЕЛЬ: КЛЮЧИ ---------- -->
+    <section class="panel" id="panel-keys" data-panel="keys" aria-label="Ключи и шлюзы" hidden>
+      <div class="panel-head">
+        <h2 class="panel-title">Ключи</h2>
+        <div class="panel-actions">
+          <button type="button" class="ghost-btn" id="btn-key-new">+ Ключ</button>
+        </div>
+      </div>
+      <div class="panel-body">
+        <p class="panel-path">Пул AI-шлюзов и GitHub-токенов, общий для всех проектов.</p>
+        <div class="list" id="keys-list"></div>
+      </div>
+    </section>
+
+    <!-- ---------- ПАНЕЛЬ: ПРОЕКТЫ ---------- -->
+    <section class="panel" id="panel-projects" data-panel="projects" aria-label="Проекты" hidden>
+      <div class="panel-head">
+        <h2 class="panel-title">Проекты</h2>
+        <div class="panel-actions">
+          <button type="button" class="ghost-btn" id="btn-project-new">+ Проект</button>
+        </div>
+      </div>
+      <div class="panel-body">
+        <p class="panel-path">Профиль репозитория: owner, repo, ветка, ключи и пресет строгости.</p>
+        <div class="list" id="projects-list"></div>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- ======================= НИЖНЯЯ НАВИГАЦИЯ ======================= -->
+  <nav class="bottom-nav" id="bottom-nav" aria-label="Основная навигация">
+    <button type="button" class="tab is-active" data-tab="chat" id="tab-chat" aria-current="page">
+      <span class="tab-ico" aria-hidden="true">💬</span>
+      <span class="tab-lbl">Чат</span>
+    </button>
+    <button type="button" class="tab" data-tab="files" id="tab-files">
+      <span class="tab-ico" aria-hidden="true">📁</span>
+      <span class="tab-lbl">Файлы</span>
+    </button>
+    <button type="button" class="tab" data-tab="keys" id="tab-keys">
+      <span class="tab-ico" aria-hidden="true">🔑</span>
+      <span class="tab-lbl">Ключи</span>
+    </button>
+    <button type="button" class="tab" data-tab="projects" id="tab-projects">
+      <span class="tab-ico" aria-hidden="true">🗂</span>
+      <span class="tab-lbl">Проекты</span>
+    </button>
+  </nav>
+
+</div>
+
+<!-- ======================= ВЫДВИЖНОЕ МЕНЮ ======================= -->
+<div class="drawer-backdrop" id="drawer-backdrop" data-close-drawer hidden></div>
+<aside class="drawer" id="drawer" aria-label="Боковое меню" aria-hidden="true">
+  <div class="drawer-head">
+    <div class="drawer-brand">
+      <span class="drawer-logo">AI</span>
+      <span class="drawer-name">AILimit</span>
+    </div>
+    <button type="button" class="icon-btn" id="btn-drawer-close" aria-label="Закрыть меню">✕</button>
+  </div>
+
+  <nav class="drawer-nav" aria-label="Действия">
+    <button type="button" class="drawer-item" id="btn-new-chat">
+      <span class="drawer-ico" aria-hidden="true">✚</span>
+      <span>Новый чат</span>
+    </button>
+    <button type="button" class="drawer-item" id="btn-archive">
+      <span class="drawer-ico" aria-hidden="true">🗄</span>
+      <span>Архив чатов</span>
+    </button>
+    <button type="button" class="drawer-item" id="btn-backup">
+      <span class="drawer-ico" aria-hidden="true">💾</span>
+      <span>Бэкап</span>
+    </button>
+  </nav>
+
+  <div class="drawer-foot">
+    <span id="drawer-project-label">проект не выбран</span>
+    <span class="drawer-ver">v1.0.0</span>
+  </div>
+</aside>
+
+<!-- ======================= ПОЛНОЭКРАННЫЙ ВВОД ======================= -->
+<section class="fs-editor" id="fullscreen-editor" aria-label="Полноэкранный ввод" hidden>
+  <header class="fs-head">
+    <button type="button" class="icon-btn" id="btn-fs-close" aria-label="Свернуть">⤡</button>
+    <span class="fs-title">Большое ТЗ</span>
+    <span class="fs-counter" id="fs-counter">0</span>
+  </header>
+  <textarea
+    id="prompt-full"
+    class="fs-textarea"
+    placeholder="Вставь сюда ТЗ, стек, ограничения, список файлов…"
+    spellcheck="false"></textarea>
+  <footer class="fs-foot">
+    <button type="button" class="ghost-btn" id="btn-fs-clear">Очистить</button>
+    <button type="button" class="send-btn" id="btn-fs-apply">Применить</button>
+  </footer>
+</section>
+
+<!-- ======================= МОДАЛЬНЫЕ ОКНА ======================= -->
+<div class="modal-host" id="modal-host" hidden>
+  <div class="modal-backdrop" id="modal-backdrop" data-close-modal></div>
+  <div class="modal-sheet" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-head">
+      <h2 class="modal-title" id="modal-title">Заголовок</h2>
+      <button type="button" class="icon-btn" id="modal-close" aria-label="Закрыть" data-close-modal>✕</button>
+    </div>
+    <div class="modal-body" id="modal-body"></div>
+    <div class="modal-actions" id="modal-actions"></div>
+  </div>
+</div>
+
+<!-- ======================= ТОСТЫ ======================= -->
+<div class="toast-host" id="toast-host" role="status" aria-live="polite"></div>
+
+<noscript>
+  <p style="color:#E6EAF2;padding:16px">Для работы AILimit нужен включённый JavaScript.</p>
+</noscript>
+
+<script type="module" src="app.js"></script>
 </body>
 </html>

@@ -1,16 +1,14 @@
 /* =========================================================================
  * app.js — контроллер AILimit
- *  • НИ ОДНОГО статического import: все модули грузятся динамически
- *  • оболочка (вкладки, меню, 🧠, 🌐, ✨) привязывается до загрузки модулей
- *  • каждый блок инициализации и каждый обработчик — в своём try/catch
+ *  • ноль статических импортов: модули грузятся динамически
+ *  • оболочка (вкладки, меню, 🧠, 🌐, ✨) привязывается до IndexedDB
+ *  • тонкие параметры API, тарифы и модели правятся на лету
  * ========================================================================= */
 
 window.__ailimitReady = true;
 
 const $ = (id) => document.getElementById(id);
 const ACTIVE_PROJECT = 'ailimit:active-project';
-
-/* ---------------------------------------------------------------- загрузчик модулей */
 
 const LOADERS = {
   db: () => import('./db.js'),
@@ -55,15 +53,6 @@ async function optional(name) {
   }
 }
 
-const db = () => load('db');
-const ai = () => load('ai');
-const parser = () => load('parser');
-const economy = () => load('economy');
-const advisor = () => load('advisor');
-const github = () => load('github');
-
-/* ---------------------------------------------------------------- состояние */
-
 const state = {
   projectId: '',
   project: null,
@@ -82,8 +71,6 @@ const state = {
   bindFailures: [],
 };
 
-/* ---------------------------------------------------------------- базовое */
-
 const node = (tag, className, text) => {
   const element = document.createElement(tag);
   if (className) element.className = className;
@@ -98,14 +85,28 @@ const button = (className, label, onClick) => {
   return element;
 };
 
+const field = (labelText, control, hint) => {
+  const wrap = node('div', 'field');
+  wrap.appendChild(node('label', '', labelText));
+  wrap.appendChild(control);
+  if (hint) wrap.appendChild(node('p', 'field__hint', hint));
+  return wrap;
+};
+
+const inputOf = (value, placeholder = '', type = 'text') => {
+  const input = node('input');
+  input.type = type;
+  input.value = String(value ?? '');
+  if (placeholder) input.placeholder = placeholder;
+  return input;
+};
+
 let redactFn = null;
 
 async function ensureRedact() {
   if (redactFn) return redactFn;
   const net = await optional('net');
-  redactFn = typeof net?.redactSecrets === 'function'
-    ? net.redactSecrets
-    : (value) => String(value ?? '');
+  redactFn = typeof net?.redactSecrets === 'function' ? net.redactSecrets : (value) => String(value ?? '');
   return redactFn;
 }
 
@@ -186,7 +187,7 @@ async function confirmAction(options) {
   return window.confirm(options?.message || 'Подтвердить действие?');
 }
 
-/* ---------------------------------------------------------------- drawer */
+/* ---------------------------------------------------------------- drawer / tabs */
 
 function openDrawer() {
   const drawer = $('drawer');
@@ -212,8 +213,6 @@ function closeDrawer() {
   }, 220);
 }
 
-/* ---------------------------------------------------------------- вкладки */
-
 function switchTab(name) {
   const target = name || 'chat';
   state.tab = target;
@@ -233,8 +232,6 @@ function switchTab(name) {
   if (target === 'keys') safe(renderKeys)();
   if (target === 'projects') safe(renderProjects)();
 }
-
-/* ---------------------------------------------------------------- шапка */
 
 function updateHeader() {
   const nameEl = $('active-project-name');
@@ -256,8 +253,7 @@ async function refreshBudget() {
   if (!state.chat) return;
   try {
     const eco = await optional('economy');
-    const line = eco && state.project ? eco.budgetLine(state.project) : '';
-    state.chat.setBudget(line);
+    state.chat.setBudget(eco && state.project ? eco.budgetLine(state.project) : '');
   } catch (error) {
     console.warn('[AILimit] budget', error);
   }
@@ -266,7 +262,7 @@ async function refreshBudget() {
 async function ensureClient(force = false) {
   if (state.gh && !force) return state.gh;
   if (!state.projectId) throw new Error('Проект не выбран');
-  const { GitHubClient } = await github();
+  const { GitHubClient } = await load('github');
   state.gh = await GitHubClient.fromProject(state.projectId);
   return state.gh;
 }
@@ -275,14 +271,14 @@ async function ensureClient(force = false) {
 
 async function ensureLocalSession() {
   if (!state.projectId) return null;
-  const { listSessions, createSession } = await db();
+  const { listSessions, createSession } = await load('db');
   const rows = await listSessions(state.projectId);
   if (rows.length) return rows[0];
   return createSession(state.projectId, { title: 'Новый чат', mode: state.tariff });
 }
 
 async function activateProject(projectId) {
-  const { getProject, getKey, listSessions } = await db();
+  const { getProject, getKey, listSessions } = await load('db');
   const project = await getProject(projectId);
   if (!project) throw new Error('Проект не найден');
   state.project = project;
@@ -294,7 +290,7 @@ async function activateProject(projectId) {
   } catch (_) { /* приватный режим */ }
 
   try {
-    const { GitHubClient } = await github();
+    const { GitHubClient } = await load('github');
     state.gh = await GitHubClient.fromProject(project.id);
   } catch (error) {
     state.gh = null;
@@ -321,8 +317,7 @@ async function activateProject(projectId) {
   if (state.sessions) {
     try {
       await state.sessions.refresh(project.id);
-      const session = await state.sessions.ensureSession(project.id);
-      await loadSession(session);
+      await loadSession(await state.sessions.ensureSession(project.id));
     } catch (error) {
       console.warn('[AILimit] sessions', error);
       await loadSession(await ensureLocalSession());
@@ -346,19 +341,17 @@ async function loadSession(session) {
     state.chat.render([]);
     return;
   }
-  const { listMessages } = await db();
+  const { listMessages } = await load('db');
   const eco = await optional('economy');
   state.chat.setSession(session.id);
-  const messages = await listMessages(session.id);
-  state.chat.render(messages);
+  state.chat.render(await listMessages(session.id));
   if (session.mode && eco) state.chat.setTariff(eco.normalizeTariff(session.mode));
 }
 
 async function handleSessionChange(event) {
   if (!event) return;
   if (event.projectId && state.projectId && event.projectId !== state.projectId) return;
-  const session = state.sessions?.getActiveSession?.() || event.session || null;
-  await loadSession(session);
+  await loadSession(state.sessions?.getActiveSession?.() || event.session || null);
   updateHeader();
 }
 
@@ -367,14 +360,42 @@ async function handleSessionChange(event) {
 async function computePreflight({ text = '', tariffId = state.tariff } = {}) {
   const eco = await optional('economy');
   if (!eco) return null;
-  const cfg = eco.tariff(tariffId);
-  const inputTokens = eco.estimateTokens(text) + state.contextTokens;
+  const cfg = eco.resolveTariff(tariffId, state.project);
   return eco.preflight({
     tariffId: cfg.id,
-    inputTokens,
+    inputTokens: eco.estimateTokens(text) + state.contextTokens,
     files: state.attached.length || cfg.files,
     project: state.project,
   });
+}
+
+/* ---------------------------------------------------------------- советник */
+
+async function advisorContext(project, key) {
+  const aiMod = await load('ai');
+  let advisorModel = '';
+  try {
+    const conn = aiMod.resolveConnection(project, key, { mode: 'expert' });
+    advisorModel = String(conn.advisorModel || '').trim();
+  } catch (_) {
+    advisorModel = '';
+  }
+  if (!advisorModel) return { project, key, advisorModel };
+
+  const projectMeta = project.meta && typeof project.meta === 'object' ? project.meta : {};
+  const keyMeta = key && key.meta && typeof key.meta === 'object' ? key.meta : {};
+  return {
+    advisorModel,
+    project: {
+      ...project,
+      meta: { ...projectMeta, models: { ...(projectMeta.models || {}), economy: advisorModel } },
+    },
+    key: {
+      ...key,
+      model: advisorModel,
+      meta: { ...keyMeta, models: { ...(keyMeta.models || {}), economy: advisorModel } },
+    },
+  };
 }
 
 /* ---------------------------------------------------------------- чат */
@@ -384,9 +405,7 @@ async function handleSend({ text, mode }) {
     toast('Интерфейс чата не загрузился — обновите приложение', 'error');
     return;
   }
-  const {
-    addMessage, getKey, getProject, listMessages,
-  } = await db();
+  const { addMessage, getKey, getProject, listMessages } = await load('db');
   const project = state.project || (state.projectId ? await getProject(state.projectId) : null);
   if (!project) {
     toast('Сначала создайте или выберите проект', 'error');
@@ -406,7 +425,7 @@ async function handleSend({ text, mode }) {
   state.chat.showStage('Проверяю доступ к репозиторию…');
   const userMessage = await addMessage(session.id, { role: 'user', content: text });
   state.chat.appendMessage(userMessage);
-  const aiMod = await ai();
+  const aiMod = await load('ai');
   state.controller = new AbortController();
   const estimate = (await computePreflight({ text, tariffId })) || { inputTokens: 0 };
 
@@ -414,6 +433,7 @@ async function handleSend({ text, mode }) {
     const client = await ensureClient();
     const key = await getKey(project.keyId);
     if (!key) throw new Error('В проекте не выбран AI-ключ — добавьте его в «Ключи».');
+    state.keyCache = key;
 
     state.chat.showStage('Читаю карту проекта…');
     const tree = await client.getTree();
@@ -437,7 +457,7 @@ async function handleSend({ text, mode }) {
       onStage: (stage) => state.chat.showStage(stage.message || 'Работаю…'),
     });
 
-    const parserMod = await parser();
+    const parserMod = await load('parser');
     state.contextTokens = Math.min(30000, result.promptTokens || state.contextTokens);
     const parsed = parserMod.parseAiResponse(result.answer.content, { finishReason: result.finishReason });
     state.lastRun = { userMessage: text, files: parsed.files.map((file) => file.path), tariffId };
@@ -462,6 +482,7 @@ async function handleSend({ text, mode }) {
       finishReason: result.finishReason,
       truncatedPath: parsed.truncatedFile?.path || '',
       tariffId,
+      answerSource: result.answer.source || 'message.content',
       guard: {
         level: guard.level,
         presetLabel: `Diff Guard · ${guard.preset}`,
@@ -496,6 +517,8 @@ async function handleSend({ text, mode }) {
         model: result.model,
         inputTokens: usage.prompt_tokens || result.promptTokens || estimate.inputTokens,
         outputTokens: usage.completion_tokens || tokensOut,
+        tariffId,
+        project,
       });
       state.project = (await eco.recordSpend(state.projectId, { rub: spent, kind: 'step' })) || state.project;
       await refreshBudget();
@@ -522,16 +545,24 @@ async function handleSend({ text, mode }) {
     if (error?.name === 'AbortedError') {
       toast('Остановлено', 'ok');
     } else {
+      const snippet = String(error?.rawResponseSnippet || '');
+      const detail = [
+        error?.message || '',
+        snippet ? `Ответ сервера (${snippet.length} симв.): ${snippet}` : '',
+      ].filter(Boolean).join('\n\n');
+
       const failed = await addMessage(session.id, {
         role: 'assistant',
         content: redact(error?.message || 'Ошибка запроса'),
         error: true,
+        meta: snippet ? { rawResponseSnippet: snippet } : null,
       });
       state.chat.appendMessage(failed);
       await runDiagnosis({
-        kind: 'network',
-        detail: error?.message || '',
+        kind: snippet || error?.name === 'EmptyAnswerError' ? 'empty-answer' : 'network',
+        detail,
         userMessage: text,
+        snippet,
         messageId: failed.id,
       });
     }
@@ -543,16 +574,14 @@ async function handleSend({ text, mode }) {
 
 function stopGeneration() {
   if (state.controller) {
-    try {
-      state.controller.abort();
-    } catch (_) { /* noop */ }
+    try { state.controller.abort(); } catch (_) { /* noop */ }
   }
   state.chat?.hideStage();
   state.chat?.setBusy(false);
 }
 
 async function truncateFrom(sessionId, messageId) {
-  const { listMessages, deleteMessage } = await db();
+  const { listMessages, deleteMessage } = await load('db');
   const all = await listMessages(sessionId);
   const index = all.findIndex((item) => item.id === messageId);
   if (index < 0) return all;
@@ -563,14 +592,13 @@ async function truncateFrom(sessionId, messageId) {
 async function handleEdit(message) {
   const session = state.sessions?.getActiveSession?.() || await ensureLocalSession();
   if (!session) return;
-  const remaining = await truncateFrom(session.id, message.id);
-  state.chat?.render(remaining);
+  state.chat?.render(await truncateFrom(session.id, message.id));
   state.chat?.setInput(message.content || '');
   updateHeader();
 }
 
 async function handleRepeat(message) {
-  const { listMessages } = await db();
+  const { listMessages } = await load('db');
   const session = state.sessions?.getActiveSession?.() || await ensureLocalSession();
   if (!session) return;
   const all = await listMessages(session.id);
@@ -581,33 +609,28 @@ async function handleRepeat(message) {
     toast('Нет исходного запроса для повтора', 'error');
     return;
   }
-  const remaining = await truncateFrom(session.id, source.id);
-  state.chat?.render(remaining);
+  state.chat?.render(await truncateFrom(session.id, source.id));
   await handleSend({ text: source.content, mode: state.chat?.getTariff?.() || state.tariff });
 }
 
 /* ---------------------------------------------------------------- диагностика */
 
 async function runDiagnosis({ kind, detail = '', userMessage = '', snippet = '', messageId = null }) {
-  const { addMessage } = await db();
+  const { addMessage, getKey } = await load('db');
   const session = state.sessions?.getActiveSession?.() || await ensureLocalSession();
   if (!session || !state.project) return null;
   state.chat?.showStage('Разбираю причину сбоя…');
   try {
-    const advisorMod = await advisor();
-    const { getKey } = await db();
+    const advisorMod = await load('advisor');
     const key = state.keyCache || (state.project.keyId ? await getKey(state.project.keyId) : null);
+    const ctx = await advisorContext(state.project, key);
     let architecture = '';
     if (state.gh) {
-      try {
-        architecture = (await state.gh.readFile('ARCHITECTURE.md')) || '';
-      } catch (_) {
-        architecture = '';
-      }
+      try { architecture = (await state.gh.readFile('ARCHITECTURE.md')) || ''; } catch (_) { architecture = ''; }
     }
     const result = await advisorMod.diagnoseFailure({
-      project: state.project,
-      key,
+      project: ctx.project,
+      key: ctx.key,
       kind,
       detail,
       userMessage,
@@ -625,7 +648,7 @@ async function runDiagnosis({ kind, detail = '', userMessage = '', snippet = '',
           fixes: result.fixes,
           via: result.via,
         },
-        context: { kind, userMessage, messageId },
+        context: { kind, userMessage, messageId, detail, snippet },
       },
     });
     state.chat?.hideStage();
@@ -648,21 +671,22 @@ async function runDiagnosis({ kind, detail = '', userMessage = '', snippet = '',
 async function handleDiagnose({ kind = 'empty-answer', message = null }) {
   const context = message?.meta?.context || {};
   await runDiagnosis({
-    kind,
+    kind: context.kind || kind,
+    detail: context.detail || '',
     userMessage: context.userMessage || '',
-    snippet: message?.content || '',
+    snippet: context.snippet || message?.meta?.rawResponseSnippet || message?.content || '',
     messageId: context.messageId || message?.id || null,
   });
 }
 
 async function continueTail(message) {
-  const { getMessage, updateMessage, getKey } = await db();
+  const { getMessage, updateMessage, getKey } = await load('db');
   const session = state.sessions?.getActiveSession?.() || await ensureLocalSession();
   const project = state.project;
   if (!session || !project) throw new Error('Нет активного проекта');
 
-  const parserMod = await parser();
-  const aiMod = await ai();
+  const parserMod = await load('parser');
+  const aiMod = await load('ai');
   const record = (await getMessage(message.id)) || message;
   const parsed = parserMod.parseAiResponse(record.content, { finishReason: record.meta?.finishReason });
   const file = parsed.truncatedFile;
@@ -684,7 +708,11 @@ async function continueTail(message) {
       userMessage: state.lastRun?.userMessage || '',
       architecture,
     });
-    if (!result.ok) throw new Error(result.error || 'Не удалось дописать файл');
+    if (!result.ok) {
+      const error = new Error(result.error || 'Не удалось дописать файл');
+      error.rawResponseSnippet = result.rawResponseSnippet || '';
+      throw error;
+    }
     const merged = parserMod.mergeTail(file, result.tail);
     const updated = await updateMessage(record.id, {
       meta: { ...(record.meta || {}), tailFix: { path: merged.path, content: merged.content } },
@@ -705,7 +733,7 @@ async function handleFix({ action, message }) {
     return;
   }
   if (action === 'split') {
-    const advisorMod = await advisor();
+    const advisorMod = await load('advisor');
     switchTab('chat');
     state.chat?.setInput(advisorMod.splitIntoTwoSteps(context.userMessage || '', state.lastRun?.files || []));
     toast('Задача разбита на 2 шага', 'ok');
@@ -733,8 +761,8 @@ async function handleFix({ action, message }) {
 /* ---------------------------------------------------------------- применение */
 
 async function handleApply(message) {
-  const { getMessage, updateMessage, updateSession } = await db();
-  const parserMod = await parser();
+  const { getMessage, updateMessage, updateSession } = await load('db');
+  const parserMod = await load('parser');
   const project = state.project;
   if (!project) throw new Error('Проект не выбран');
   const client = await ensureClient();
@@ -765,8 +793,7 @@ async function handleApply(message) {
     status: 'applied',
     commit: { sha: result.commitSha, url: result.commitUrl, files: result.files, mode: result.mode },
   };
-  const updated = await updateMessage(record.id, { meta });
-  state.chat?.updateMessage(updated);
+  state.chat?.updateMessage(await updateMessage(record.id, { meta }));
   toast(`Запушено файлов: ${result.files.length}`, 'ok');
 
   const session = state.sessions?.getActiveSession?.() || null;
@@ -779,15 +806,14 @@ async function handleApply(message) {
 }
 
 async function handleReject(message) {
-  const { getMessage, updateMessage } = await db();
+  const { getMessage, updateMessage } = await load('db');
   const record = (await getMessage(message.id)) || message;
   const meta = { ...(record.meta || {}), status: 'rejected' };
-  const updated = await updateMessage(record.id, { meta });
-  state.chat?.updateMessage(updated);
+  state.chat?.updateMessage(await updateMessage(record.id, { meta }));
 }
 
 async function handleRollback(message) {
-  const { getMessage, updateMessage, listSnapshots } = await db();
+  const { getMessage, updateMessage, listSnapshots } = await load('db');
   const project = state.project;
   if (!project) throw new Error('Проект не выбран');
   const client = await ensureClient();
@@ -813,8 +839,7 @@ async function handleRollback(message) {
     status: 'rejected',
     rollback: { sha: result.commitSha, url: result.commitUrl, files: result.files },
   };
-  const updated = await updateMessage(record.id, { meta });
-  state.chat?.updateMessage(updated);
+  state.chat?.updateMessage(await updateMessage(record.id, { meta }));
   toast(`Откат применён: ${result.files.length} файл(ов)`, 'ok');
 }
 
@@ -842,31 +867,30 @@ async function handleFilesPicker() {
 }
 
 async function handleImprove(text) {
-  const { getKey } = await db();
+  const { getKey } = await load('db');
   const project = state.project;
   if (!project) {
     toast('Сначала выберите проект', 'error');
     return { improved: '', error: 'Нет проекта' };
   }
-  const advisorMod = await advisor();
+  const advisorMod = await load('advisor');
   const key = state.keyCache || (project.keyId ? await getKey(project.keyId) : null);
+  const ctx = await advisorContext(project, key);
   let architecture = '';
   let devlog = '';
   if (state.gh) {
-    try {
-      architecture = (await state.gh.readFile('ARCHITECTURE.md')) || '';
-    } catch (_) {
-      architecture = '';
-    }
-    try {
-      devlog = (await state.gh.readFile('DEVLOG.md')) || '';
-    } catch (_) {
-      devlog = '';
-    }
+    try { architecture = (await state.gh.readFile('ARCHITECTURE.md')) || ''; } catch (_) { architecture = ''; }
+    try { devlog = (await state.gh.readFile('DEVLOG.md')) || ''; } catch (_) { devlog = ''; }
   }
-  state.chat?.showStage('Улучшаю ТЗ…');
+  state.chat?.showStage(`Улучшаю ТЗ${ctx.advisorModel ? ` (${ctx.advisorModel})` : ''}…`);
   try {
-    const result = await advisorMod.improvePrompt({ project, key, text, architecture, devlog });
+    const result = await advisorMod.improvePrompt({
+      project: ctx.project,
+      key: ctx.key,
+      text,
+      architecture,
+      devlog,
+    });
     if (result.via === 'ai') {
       const eco = await optional('economy');
       if (eco) state.project = (await eco.recordSpend(state.projectId, { rub: 0.2, kind: 'fix' })) || state.project;
@@ -878,31 +902,312 @@ async function handleImprove(text) {
   }
 }
 
+/* ---------------------------------------------------------------- тарифы и цены */
+
+async function openTariffSettings({ project = null, provider = '', onSaved = null } = {}) {
+  const eco = await optional('economy');
+  if (!eco) {
+    report(new Error('economy.js недоступен'));
+    return null;
+  }
+
+  const conf = eco.loadSettings();
+  const draft = {
+    currency: conf.currency,
+    rubMode: conf.rubMode,
+    usd: Number(conf.rates.usd) || 92,
+    eur: Number(conf.rates.eur) || 100,
+    limit: project ? eco.budgetOf(project).limitRub : conf.budgetLimitRub,
+    provider: provider || conf.presetProvider || 'aitunnel',
+    rows: {},
+  };
+
+  const readRows = () => {
+    eco.tariffList(project).forEach((cfg) => {
+      const price = eco.priceFor(cfg.model, eco.loadSettings());
+      draft.rows[cfg.id] = {
+        model: cfg.model || '',
+        priceIn: Number.isFinite(Number(cfg.priceIn)) ? Number(cfg.priceIn) : price.input,
+        priceOut: Number.isFinite(Number(cfg.priceOut)) ? Number(cfg.priceOut) : price.output,
+        reserve: Number(cfg.reserve) || 1,
+      };
+    });
+  };
+  readRows();
+
+  const modal = await openModalSafe({
+    title: project ? `Тарифы · ${project.owner}/${project.repo}` : 'Тарифы, модели и цены',
+    render(body) {
+      const draw = () => {
+        body.replaceChildren();
+
+        const currencySelect = node('select');
+        Object.values(eco.CURRENCIES).forEach((currency) => {
+          const option = node('option', '', `${currency.code} ${currency.symbol}`);
+          option.value = currency.id;
+          currencySelect.appendChild(option);
+        });
+        currencySelect.value = draft.currency;
+        currencySelect.addEventListener('change', () => { draft.currency = currencySelect.value; });
+
+        const rubToggle = node('input');
+        rubToggle.type = 'checkbox';
+        rubToggle.checked = draft.rubMode;
+        rubToggle.addEventListener('change', () => { draft.rubMode = rubToggle.checked; });
+        const rubRow = node('label', 'field__hint', '');
+        rubRow.append(rubToggle, document.createTextNode(' Цены шлюза уже в рублях (AITUNNEL, Polza AI)'));
+
+        const usdInput = inputOf(draft.usd, '92', 'number');
+        usdInput.addEventListener('input', () => { draft.usd = Number(usdInput.value) || 0; });
+        const eurInput = inputOf(draft.eur, '100', 'number');
+        eurInput.addEventListener('input', () => { draft.eur = Number(eurInput.value) || 0; });
+        const limitInput = inputOf(draft.limit, '1000', 'number');
+        limitInput.addEventListener('input', () => { draft.limit = Number(limitInput.value) || 0; });
+
+        body.append(
+          field('Валюта отображения', currencySelect),
+          field('Режим', rubRow, 'Выключите, чтобы пересчитывать рубли по курсу.'),
+          field('Курс USD → ₽', usdInput),
+          field('Курс EUR → ₽', eurInput),
+          field('Предупреждающий лимит, ₽', limitInput, project
+            ? `Потрачено: ${eco.formatMoney(eco.budgetOf(project).spentRub)}`
+            : 'Применяется к проектам без своего лимита.'),
+        );
+
+        const providerSelect = node('select');
+        Object.entries(eco.PROVIDER_PRESETS).forEach(([id]) => {
+          const option = node('option', '', id);
+          option.value = id;
+          providerSelect.appendChild(option);
+        });
+        providerSelect.value = draft.provider;
+        providerSelect.addEventListener('change', () => { draft.provider = providerSelect.value; });
+
+        const autoBtn = button('ctrl-btn', 'Авто-рекомендации под шлюз', () => {
+          eco.autoRecommend(draft.provider);
+          readRows();
+          draw();
+          toast(`Подставлены модели и цены ${draft.provider}`, 'ok');
+        });
+        const providerRow = node('div', 'field');
+        providerRow.appendChild(node('label', '', 'Шлюз для авто-подстановки'));
+        providerRow.appendChild(providerSelect);
+        providerRow.appendChild(autoBtn);
+        providerRow.appendChild(node('p', 'field__hint', 'Все поля ниже остаются открытыми для ручной правки.'));
+        body.appendChild(providerRow);
+
+        eco.TARIFF_ORDER.forEach((id) => {
+          const cfg = eco.TARIFFS[id];
+          const row = draft.rows[id];
+          const card = node('div', 'price-card');
+          card.appendChild(node('div', 'price-card__title', `${cfg.icon} ${cfg.label} · ${cfg.hint}`));
+
+          const modelInput = inputOf(row.model, cfg.models[0]);
+          modelInput.addEventListener('input', () => { row.model = modelInput.value.trim(); });
+
+          const priceIn = inputOf(row.priceIn, 'вход', 'number');
+          priceIn.addEventListener('input', () => { row.priceIn = Number(priceIn.value) || 0; });
+
+          const priceOut = inputOf(row.priceOut, 'выход', 'number');
+          priceOut.addEventListener('input', () => { row.priceOut = Number(priceOut.value) || 0; });
+
+          const reserve = inputOf(row.reserve, '1.3', 'number');
+          reserve.step = '0.05';
+          reserve.min = '1';
+          reserve.max = '3';
+          reserve.addEventListener('input', () => { row.reserve = Number(reserve.value) || cfg.reserve; });
+
+          card.append(
+            field('ID модели-кодера', modelInput),
+            field('Цена за 1M вход, ₽', priceIn),
+            field('Цена за 1M выход, ₽', priceOut),
+            field('Коэф. запаса на правки', reserve),
+          );
+          body.appendChild(card);
+        });
+      };
+
+      draw();
+    },
+    actions: [
+      { id: 'close', label: 'Закрыть', kind: 'ghost' },
+      {
+        id: 'reset',
+        label: 'Сбросить тарифы',
+        kind: 'ghost',
+        close: false,
+        onClick: async () => {
+          eco.TARIFF_ORDER.forEach((id) => eco.clearTariffOverride(id));
+          if (project?.id) await eco.resetProjectTariffs(project.id);
+          readRows();
+          modal?.close();
+          toast('Тарифы сброшены к базовым', 'ok');
+          if (typeof onSaved === 'function') onSaved();
+        },
+      },
+      {
+        id: 'save',
+        label: 'Сохранить',
+        kind: 'primary',
+        onClick: async () => {
+          eco.saveSettings({
+            currency: draft.currency,
+            rubMode: draft.rubMode,
+            rates: { usd: Number(draft.usd) || 0, eur: Number(draft.eur) || 0 },
+            presetProvider: draft.provider,
+          });
+          eco.TARIFF_ORDER.forEach((id) => {
+            const row = draft.rows[id];
+            eco.saveTariffOverride(id, {
+              model: row.model,
+              priceIn: row.priceIn,
+              priceOut: row.priceOut,
+              reserve: row.reserve,
+            });
+          });
+          if (project?.id) {
+            await eco.setBudgetLimit(project.id, draft.limit);
+            const { getProject } = await load('db');
+            const fresh = await getProject(project.id);
+            if (fresh) state.project = fresh;
+          } else {
+            eco.saveSettings({ budgetLimitRub: draft.limit });
+          }
+          toast('Тарифы и цены сохранены', 'ok');
+          if (typeof onSaved === 'function') onSaved();
+          await refreshBudget();
+        },
+      },
+    ],
+  });
+
+  return modal;
+}
+
+async function openProjectTariffs(project) {
+  const eco = await optional('economy');
+  if (!eco || !project?.id) return null;
+
+  const draft = {};
+  eco.tariffList(project).forEach((cfg) => {
+    draft[cfg.id] = {
+      model: cfg.model || '',
+      priceIn: Number.isFinite(Number(cfg.priceIn)) ? Number(cfg.priceIn) : '',
+      priceOut: Number.isFinite(Number(cfg.priceOut)) ? Number(cfg.priceOut) : '',
+      reserve: Number(cfg.reserve) || 1,
+    };
+  });
+
+  const modal = await openModalSafe({
+    title: `Тарифы проекта ${project.owner}/${project.repo}`,
+    render(body) {
+      body.appendChild(node('p', 'panel-path', 'Пустое поле = наследовать значение из общего профиля шлюза.'));
+
+      eco.TARIFF_ORDER.forEach((id) => {
+        const cfg = eco.TARIFFS[id];
+        const row = draft[id];
+        const card = node('div', 'price-card');
+        card.appendChild(node('div', 'price-card__title', `${cfg.icon} ${cfg.label}`));
+
+        const modelInput = inputOf(row.model, cfg.models[0]);
+        modelInput.addEventListener('input', () => { row.model = modelInput.value.trim(); });
+
+        const priceIn = inputOf(row.priceIn, 'наследовать', 'number');
+        priceIn.addEventListener('input', () => { row.priceIn = priceIn.value === '' ? '' : Number(priceIn.value) || 0; });
+
+        const priceOut = inputOf(row.priceOut, 'наследовать', 'number');
+        priceOut.addEventListener('input', () => { row.priceOut = priceOut.value === '' ? '' : Number(priceOut.value) || 0; });
+
+        const reserve = inputOf(row.reserve, 'наследовать', 'number');
+        reserve.step = '0.05';
+        reserve.addEventListener('input', () => { row.reserve = reserve.value === '' ? '' : Number(reserve.value) || 0; });
+
+        card.append(
+          field('Модель', modelInput),
+          field('Вход, ₽ / 1M', priceIn),
+          field('Выход, ₽ / 1M', priceOut),
+          field('Коэф. запаса', reserve),
+        );
+        body.appendChild(card);
+      });
+    },
+    actions: [
+      { id: 'cancel', label: 'Отмена', kind: 'ghost' },
+      {
+        id: 'reset',
+        label: 'Сбросить к общим',
+        kind: 'ghost',
+        close: false,
+        onClick: async () => {
+          await eco.resetProjectTariffs(project.id);
+          const { getProject } = await load('db');
+          const fresh = await getProject(project.id);
+          if (fresh && state.projectId === fresh.id) state.project = fresh;
+          modal?.close();
+          toast('Проект использует общие тарифы', 'ok');
+          await renderProjects();
+        },
+      },
+      {
+        id: 'save',
+        label: 'Сохранить проект',
+        kind: 'primary',
+        onClick: async () => {
+          await eco.saveProjectTariffs(project.id, draft);
+          const { getProject } = await load('db');
+          const fresh = await getProject(project.id);
+          if (fresh && state.projectId === fresh.id) state.project = fresh;
+          toast('Тарифы проекта сохранены', 'ok');
+          await renderProjects();
+          await refreshBudget();
+          state.chat?.refreshPreflight?.();
+        },
+      },
+    ],
+  });
+
+  return modal;
+}
+
 /* ---------------------------------------------------------------- ключи */
 
 async function renderKeys() {
   const list = $('keys-list');
   if (!list) return;
   list.replaceChildren(node('p', 'panel-path', 'Загрузка…'));
-  const { listKeys } = await db();
+  const { listKeys } = await load('db');
   const keys = await listKeys();
   list.replaceChildren();
   if (!keys.length) {
     list.appendChild(node('p', 'panel-path', 'Ключей нет. Добавьте AI-шлюз и GitHub-токен.'));
     return;
   }
+
   const aiMod = await optional('ai');
   const githubMod = await optional('github');
+  const eco = await optional('economy');
 
   keys.forEach((key) => {
     const row = node('div', 'list-item');
     const main = node('div', 'list-item__main');
     main.appendChild(node('span', '', key.label || (key.type === 'github' ? 'GitHub-токен' : 'AI-ключ')));
-    main.appendChild(node('span', 'list-item__sub', [
-      key.type === 'github' ? 'GitHub' : 'AI',
-      key.type === 'github' ? (key.baseUrl || 'api.github.com') : (key.provider || 'custom'),
-      key.type === 'github' ? '' : (key.model || 'модель из пресета'),
-    ].filter(Boolean).join(' · ')));
+
+    let sub = '';
+    if (key.type === 'github') {
+      sub = `GitHub · ${key.baseUrl || 'api.github.com'}`;
+    } else {
+      const options = key.meta?.options || {};
+      const parts = [
+        key.provider || 'custom',
+        key.model || 'модель из пресета',
+        `max_tokens ${Number(options.maxTokens) || 8192}`,
+        `t ${Number.isFinite(Number(options.temperature)) ? options.temperature : 0.3}`,
+      ];
+      if (options.routerModel) parts.push('router');
+      if (options.advisorModel) parts.push('advisor');
+      sub = parts.join(' · ');
+    }
+    main.appendChild(node('span', 'list-item__sub', sub));
     row.appendChild(main);
 
     row.appendChild(button('ctrl-btn', 'Проверить', async () => {
@@ -922,6 +1227,14 @@ async function renderKeys() {
         report(error);
       }
     }));
+
+    if (key.type !== 'github') {
+      row.appendChild(button('ctrl-btn', 'Тарифы', () => safe(openTariffSettings)({
+        provider: key.provider || 'aitunnel',
+        onSaved: () => { safe(renderKeys)(); },
+      })));
+    }
+
     row.appendChild(button('ctrl-btn', 'Изменить', () => safe(openKeyEditor)(key)));
     row.appendChild(button('icon-btn', '🗑', () => safe(async () => {
       const ok = await confirmAction({
@@ -931,7 +1244,7 @@ async function renderKeys() {
         danger: true,
       });
       if (!ok) return;
-      const { deleteKey } = await db();
+      const { deleteKey } = await load('db');
       await deleteKey(key.id);
       state.gh = null;
       state.keyCache = null;
@@ -940,33 +1253,48 @@ async function renderKeys() {
     })()));
     list.appendChild(row);
   });
+
+  if (eco) {
+    const hint = node('p', 'field__hint', eco.budgetLine(state.project));
+    hint.style.marginTop = '10px';
+    list.appendChild(hint);
+  }
 }
 
 async function openKeyEditor(existing) {
-  const { getKey, saveKey } = await db();
+  const { getKey, saveKey } = await load('db');
   const aiMod = await optional('ai');
   const githubMod = await optional('github');
+  const eco = await optional('economy');
+
   const record = existing?.id ? await getKey(existing.id) : existing || null;
+  const meta = record?.meta && typeof record.meta === 'object' ? record.meta : {};
+  const options = meta.options && typeof meta.options === 'object' ? meta.options : {};
+  const models = meta.models && typeof meta.models === 'object' ? meta.models : {};
+
   const form = {
     type: record?.type === 'github' ? 'github' : 'ai',
     label: record?.label || '',
     value: record?.value || '',
     provider: record?.provider || 'aitunnel',
     baseUrl: record?.baseUrl || 'https://api.aitunnel.ru/v1',
-    model: record?.model || '',
+    maxTokens: Number(options.maxTokens) || 8192,
+    temperature: Number.isFinite(Number(options.temperature)) ? Number(options.temperature) : 0.3,
+    readReasoning: options.readReasoning !== false,
+    jsonMode: options.jsonMode === true,
+    routerModel: String(options.routerModel || ''),
+    advisorModel: String(options.advisorModel || ''),
+    models: {
+      economy: String(models.economy || ''),
+      expert: String(models.expert || ''),
+      pro: String(models.pro || ''),
+      master: String(models.master || ''),
+    },
   };
 
-  await openModalSafe({
+  const modal = await openModalSafe({
     title: record ? 'Ключ' : 'Новый ключ',
     render(body) {
-      const group = (labelText, control, hint) => {
-        const wrap = node('div', 'field');
-        wrap.appendChild(node('label', '', labelText));
-        wrap.appendChild(control);
-        if (hint) wrap.appendChild(node('p', 'field__hint', hint));
-        return wrap;
-      };
-
       const typeSelect = node('select');
       [['ai', 'AI-шлюз'], ['github', 'GitHub-токен']].forEach(([value, label]) => {
         const option = node('option', '', label);
@@ -976,16 +1304,10 @@ async function openKeyEditor(existing) {
       typeSelect.value = form.type;
       typeSelect.addEventListener('change', () => { form.type = typeSelect.value; });
 
-      const labelInput = node('input');
-      labelInput.type = 'text';
-      labelInput.value = form.label;
-      labelInput.placeholder = 'AITUNNEL основной';
+      const labelInput = inputOf(form.label, 'AITUNNEL основной');
       labelInput.addEventListener('input', () => { form.label = labelInput.value; });
 
-      const valueInput = node('input');
-      valueInput.type = 'password';
-      valueInput.value = form.value;
-      valueInput.placeholder = 'sk-... / ghp_... / github_pat_...';
+      const valueInput = inputOf(form.value, 'sk-... / ghp_... / github_pat_...', 'password');
       valueInput.addEventListener('input', () => { form.value = valueInput.value; });
 
       const providerSelect = node('select');
@@ -1004,25 +1326,89 @@ async function openKeyEditor(existing) {
       providerSelect.value = form.provider;
       providerSelect.addEventListener('change', () => { form.provider = providerSelect.value; });
 
-      const baseInput = node('input');
-      baseInput.type = 'text';
-      baseInput.value = form.baseUrl;
+      const baseInput = inputOf(form.baseUrl, 'https://api.aitunnel.ru/v1');
       baseInput.addEventListener('input', () => { form.baseUrl = baseInput.value; });
 
-      const modelInput = node('input');
-      modelInput.type = 'text';
-      modelInput.value = form.model;
-      modelInput.placeholder = 'deepseek-v4.1-flash-1017';
-      modelInput.addEventListener('input', () => { form.model = modelInput.value; });
+      const modelInput = inputOf(form.models.economy || record?.model || '', 'deepseek-v4.1-flash-1017');
+      modelInput.addEventListener('input', () => { form.models.economy = modelInput.value.trim(); });
 
       body.append(
-        group('Тип', typeSelect),
-        group('Название', labelInput),
-        group('Значение', valueInput),
-        group('Провайдер (для AI)', providerSelect),
-        group('Base URL (для AI)', baseInput),
-        group('Модель «Эконом» по умолчанию', modelInput, 'Модели остальных тарифов задаются в «Экономике».'),
+        field('Тип', typeSelect),
+        field('Название', labelInput),
+        field('Значение', valueInput),
+        field('Провайдер (для AI)', providerSelect),
+        field('Base URL (для AI)', baseInput),
+        field('Модель «Эконом»', modelInput, 'Остальные тарифы — ниже или в блоке «Тарифы и цены».'),
       );
+
+      const details = node('details', 'spoiler');
+      details.appendChild(node('summary', '', 'Тонкие параметры API и модели-помощники'));
+      const detailBody = node('div', 'spoiler-body');
+      const inner = node('div');
+      inner.style.padding = '10px';
+
+      const maxTokens = inputOf(form.maxTokens, '8192', 'number');
+      maxTokens.min = '256';
+      maxTokens.max = '64000';
+      maxTokens.addEventListener('input', () => { form.maxTokens = Number(maxTokens.value) || 8192; });
+
+      const temperature = inputOf(form.temperature, '0.3', 'number');
+      temperature.step = '0.05';
+      temperature.min = '0';
+      temperature.max = '1';
+      temperature.addEventListener('input', () => { form.temperature = Number(temperature.value) || 0; });
+
+      const readReasoning = node('input');
+      readReasoning.type = 'checkbox';
+      readReasoning.checked = form.readReasoning;
+      readReasoning.addEventListener('change', () => { form.readReasoning = readReasoning.checked; });
+      const reasoningRow = node('label', 'field__hint', '');
+      reasoningRow.append(readReasoning, document.createTextNode(' Читать reasoning_content как резервный ответ'));
+
+      const jsonMode = node('input');
+      jsonMode.type = 'checkbox';
+      jsonMode.checked = form.jsonMode;
+      jsonMode.addEventListener('change', () => { form.jsonMode = jsonMode.checked; });
+      const jsonRow = node('label', 'field__hint', '');
+      jsonRow.append(jsonMode, document.createTextNode(' Передавать response_format: json_object'));
+
+      const routerInput = inputOf(form.routerModel, 'deepseek-v4.1-flash-1017');
+      routerInput.addEventListener('input', () => { form.routerModel = routerInput.value.trim(); });
+
+      const advisorInput = inputOf(form.advisorModel, 'deepseek-v4.1-flash-1017');
+      advisorInput.addEventListener('input', () => { form.advisorModel = advisorInput.value.trim(); });
+
+      inner.append(
+        field('max_tokens', maxTokens, 'Безопасное значение 8192 поддерживают все модели.'),
+        field('temperature', temperature, '0.0 — строго, 1.0 — свободно.'),
+        field('Резервный ответ', reasoningRow),
+        field('JSON-режим', jsonRow, 'Выключено: используется XML-протокол AILimit.'),
+        field('Модель-маршрутизатор файлов', routerInput, 'Самая дешёвая модель для выбора файлов.'),
+        field('Модель-советник (✨ и Диагност)', advisorInput, 'Самая дешёвая модель для микро-запросов.'),
+      );
+
+      const tariffGrid = node('div', 'price-grid');
+      ['economy', 'expert', 'pro', 'master'].forEach((id) => {
+        const cfg = eco ? eco.TARIFFS[id] : { label: id, models: [''] };
+        const card = node('div', 'price-card');
+        card.appendChild(node('div', 'price-card__title', `${cfg.icon || ''} ${cfg.label}`.trim()));
+        const input = inputOf(form.models[id], cfg.models[0]);
+        input.addEventListener('input', () => { form.models[id] = input.value.trim(); });
+        card.appendChild(field('ID модели', input));
+        tariffGrid.appendChild(card);
+      });
+      inner.appendChild(tariffGrid);
+
+      detailBody.appendChild(inner);
+      details.appendChild(detailBody);
+      body.appendChild(details);
+
+      body.appendChild(button('ctrl-btn', 'Настроить тарифы и цены', () => safe(async () => {
+        await openTariffSettings({
+          provider: form.provider,
+          onSaved: () => { safe(renderKeys)(); },
+        });
+      })));
 
       body.appendChild(button('ctrl-btn', 'Проверить связь', async () => {
         try {
@@ -1037,7 +1423,23 @@ async function openKeyEditor(existing) {
           if (!aiMod?.resolveConnection || !aiMod?.ping) throw new Error('ai.js недоступен');
           const connection = aiMod.resolveConnection(
             { meta: {} },
-            { provider: form.provider, baseUrl: form.baseUrl, value: form.value, model: form.model },
+            {
+              provider: form.provider,
+              baseUrl: form.baseUrl,
+              value: form.value,
+              model: form.models.economy,
+              meta: {
+                options: {
+                  maxTokens: form.maxTokens,
+                  temperature: form.temperature,
+                  readReasoning: form.readReasoning,
+                  jsonMode: form.jsonMode,
+                  routerModel: form.routerModel,
+                  advisorModel: form.advisorModel,
+                },
+                models: form.models,
+              },
+            },
             { mode: 'economy' },
           );
           const result = await aiMod.ping({ connection, model: connection.model });
@@ -1061,17 +1463,40 @@ async function openKeyEditor(existing) {
             provider: form.type === 'github' ? 'github' : form.provider,
             label: form.label.trim() || (form.type === 'github' ? 'GitHub-токен' : 'AI-ключ'),
             baseUrl: form.type === 'github' ? 'https://api.github.com' : form.baseUrl.trim(),
-            model: form.type === 'github' ? '' : form.model.trim(),
+            model: form.type === 'github' ? '' : (form.models.economy || '').trim(),
             value: form.value.trim(),
             note: '',
+            meta: form.type === 'github'
+              ? meta
+              : {
+                ...meta,
+                options: {
+                  maxTokens: form.maxTokens,
+                  temperature: form.temperature,
+                  readReasoning: form.readReasoning,
+                  jsonMode: form.jsonMode,
+                  routerModel: form.routerModel,
+                  advisorModel: form.advisorModel,
+                },
+                models: {
+                  economy: form.models.economy,
+                  expert: form.models.expert,
+                  pro: form.models.pro,
+                  master: form.models.master,
+                },
+              },
           });
           if (state.project?.keyId === saved.id) state.keyCache = saved;
           if (state.project?.ghKeyId === saved.id) state.gh = null;
+          modal?.close();
           await renderKeys();
+          state.chat?.refreshPreflight?.();
         },
       },
     ],
   });
+
+  return modal;
 }
 
 /* ---------------------------------------------------------------- проекты */
@@ -1080,29 +1505,38 @@ async function renderProjects() {
   const list = $('projects-list');
   if (!list) return;
   list.replaceChildren(node('p', 'panel-path', 'Загрузка…'));
-  const { listProjects } = await db();
+  const { listProjects } = await load('db');
+  const eco = await optional('economy');
   const projects = await listProjects();
   list.replaceChildren();
   if (!projects.length) {
     list.appendChild(node('p', 'panel-path', 'Проектов нет. Создайте первый или запустите Куратор старта.'));
     return;
   }
+
   projects.forEach((project) => {
     const row = node('div', 'list-item');
     if (project.id === state.projectId) row.classList.add('is-active');
     const main = node('div', 'list-item__main');
     main.appendChild(node('span', '', project.name || `${project.owner}/${project.repo}`));
-    main.appendChild(node('span', 'list-item__sub', [
+
+    const hasOwn = Boolean(project.meta?.tariffs && Object.keys(project.meta.tariffs).length);
+    const parts = [
       `${project.owner}/${project.repo}`,
       project.branch || 'main',
       project.preset || 'standard',
-    ].join(' · ')));
+      hasOwn ? 'свои тарифы' : 'тарифы ключа',
+    ];
+    if (eco) parts.push(eco.formatMoney(eco.budgetOf(project).spentRub));
+    main.appendChild(node('span', 'list-item__sub', parts.join(' · ')));
     row.appendChild(main);
+
     row.appendChild(button('ctrl-btn', project.id === state.projectId ? 'Активен' : 'Открыть', () => safe(async () => {
       await activateProject(project.id);
       switchTab('chat');
       await renderProjects();
     })()));
+    row.appendChild(button('ctrl-btn', 'Тарифы', () => safe(openProjectTariffs)(project)));
     row.appendChild(button('ctrl-btn', 'Изменить', () => safe(openProjectEditor)(project)));
     row.appendChild(button('icon-btn', '🗑', () => safe(async () => {
       const ok = await confirmAction({
@@ -1112,7 +1546,7 @@ async function renderProjects() {
         danger: true,
       });
       if (!ok) return;
-      const { deleteProject, listProjects: reload } = await db();
+      const { deleteProject, listProjects: reload } = await load('db');
       await deleteProject(project.id);
       if (state.projectId === project.id) {
         state.projectId = '';
@@ -1135,7 +1569,7 @@ async function renderProjects() {
 }
 
 async function openProjectEditor(existing) {
-  const { getProject, listKeys, saveProject } = await db();
+  const { getProject, listKeys, saveProject } = await load('db');
   const project = existing?.id ? await getProject(existing.id) : null;
   const aiKeys = await listKeys('ai');
   const ghKeys = await listKeys('github');
@@ -1154,33 +1588,16 @@ async function openProjectEditor(existing) {
     preset: project?.preset || 'standard',
   };
 
-  await openModalSafe({
+  const modal = await openModalSafe({
     title: project ? 'Проект' : 'Новый проект',
     render(body) {
-      const group = (labelText, control, hint) => {
-        const wrap = node('div', 'field');
-        wrap.appendChild(node('label', '', labelText));
-        wrap.appendChild(control);
-        if (hint) wrap.appendChild(node('p', 'field__hint', hint));
-        return wrap;
-      };
-
-      const ownerInput = node('input');
-      ownerInput.type = 'text';
-      ownerInput.value = form.owner;
-      ownerInput.placeholder = 'owner';
+      const ownerInput = inputOf(form.owner, 'owner');
       ownerInput.addEventListener('input', () => { form.owner = ownerInput.value.trim(); });
 
-      const repoInput = node('input');
-      repoInput.type = 'text';
-      repoInput.value = form.repo;
-      repoInput.placeholder = 'repo';
+      const repoInput = inputOf(form.repo, 'repo');
       repoInput.addEventListener('input', () => { form.repo = repoInput.value.trim(); });
 
-      const branchInput = node('input');
-      branchInput.type = 'text';
-      branchInput.value = form.branch;
-      branchInput.placeholder = 'main';
+      const branchInput = inputOf(form.branch, 'main');
       branchInput.addEventListener('input', () => { form.branch = branchInput.value.trim() || 'main'; });
 
       const aiSelect = node('select');
@@ -1215,13 +1632,22 @@ async function openProjectEditor(existing) {
       presetSelect.addEventListener('change', () => { form.preset = presetSelect.value; });
 
       body.append(
-        group('Owner', ownerInput, 'Никнейм из github.com/никнейм/репозиторий'),
-        group('Репозиторий', repoInput),
-        group('Ветка', branchInput),
-        group('AI-ключ', aiSelect, 'Модели 4 тарифов настраиваются в «Экономике».'),
-        group('GitHub-токен', ghSelect),
-        group('Строгость правил', presetSelect),
+        field('Owner', ownerInput, 'Никнейм из github.com/никнейм/репозиторий'),
+        field('Репозиторий', repoInput),
+        field('Ветка', branchInput),
+        field('AI-ключ', aiSelect, 'Модели и параметры берутся из профиля шлюза.'),
+        field('GitHub-токен', ghSelect),
+        field('Строгость правил', presetSelect),
       );
+
+      if (project?.id) {
+        body.appendChild(button('ctrl-btn', 'Настроить модели и тарифы для этого проекта', () => safe(async () => {
+          modal?.close();
+          await openProjectTariffs(project);
+        })()));
+      } else {
+        body.appendChild(node('p', 'field__hint', 'После создания проекта появится кнопка настройки его моделей и тарифов.'));
+      }
     },
     actions: [
       { id: 'cancel', label: 'Отмена', kind: 'ghost' },
@@ -1248,11 +1674,16 @@ async function openProjectEditor(existing) {
           if (!project || state.projectId !== saved.id) {
             await activateProject(saved.id);
             switchTab('chat');
+          } else if (state.projectId === saved.id) {
+            state.project = saved;
+            await refreshBudget();
           }
         },
       },
     ],
   });
+
+  return modal;
 }
 
 /* ---------------------------------------------------------------- файлы */
@@ -1307,8 +1738,6 @@ async function openFileEditor(path) {
   await openModalSafe({
     title: path,
     render(body) {
-      const wrap = node('div', 'field');
-      wrap.appendChild(node('label', '', 'Содержимое файла'));
       const area = node('textarea');
       area.rows = 18;
       area.spellcheck = false;
@@ -1316,8 +1745,7 @@ async function openFileEditor(path) {
       area.style.minHeight = '240px';
       area.style.fontFamily = 'var(--mono)';
       area.style.fontSize = '12.5px';
-      wrap.appendChild(area);
-      body.appendChild(wrap);
+      body.appendChild(field('Содержимое файла', area));
       body._area = area;
     },
     actions: [
@@ -1343,7 +1771,7 @@ async function openFileEditor(path) {
   });
 }
 
-/* ---------------------------------------------------------------- обработчики оболочки */
+/* ---------------------------------------------------------------- оболочка */
 
 function onPagesClick() {
   const url = state.project
@@ -1382,16 +1810,16 @@ function onMemoryClick() {
 }
 
 function onEconomyClick() {
-  if (state.modals?.openEconomySettings) return;
   safe(async () => {
-    const mod = await optional('modals');
-    if (!mod?.openEconomySettings) throw new Error('modals.js: openEconomySettings недоступен');
-    await mod.openEconomySettings({
-      project: state.project,
-      toast,
+    const { listKeys } = await load('db');
+    const keys = await listKeys('ai');
+    await openTariffSettings({
+      project: null,
+      provider: keys[0]?.provider || 'aitunnel',
       onSaved: () => {
+        safe(renderKeys)();
         safe(renderProjects)();
-        refreshBudget();
+        state.chat?.refreshPreflight?.();
       },
     });
   })();
@@ -1452,7 +1880,7 @@ function onClearChatClick() {
       danger: true,
     });
     if (!ok) return;
-    const { clearMessages } = await db();
+    const { clearMessages } = await load('db');
     await clearMessages(session.id);
     state.chat?.render([]);
     updateHeader();
@@ -1484,7 +1912,44 @@ function onFilesClick() {
   safe(handleFilesPicker)();
 }
 
-/* ---------------------------------------------------------------- привязка оболочки */
+function onBackupClick() {
+  closeDrawer();
+  safe(async () => {
+    const mod = await optional('modals');
+    if (!mod?.openBackup) throw new Error('modals.js: openBackup недоступен');
+    mod.openBackup({ toast, onImported: () => safe(afterImport)() });
+  })();
+}
+
+function onNewChatClick() {
+  closeDrawer();
+  safe(async () => {
+    if (state.sessions?.createNew) {
+      await state.sessions.createNew();
+      return;
+    }
+    if (!state.projectId) {
+      toast('Сначала выберите проект', 'error');
+      return;
+    }
+    const { createSession } = await load('db');
+    const session = await createSession(state.projectId, { title: 'Новый чат', mode: state.tariff });
+    await loadSession(session);
+    updateHeader();
+  })();
+}
+
+function onArchiveClick() {
+  safe(async () => {
+    if (state.sessions?.openArchive) {
+      await state.sessions.openArchive();
+      return;
+    }
+    toast('Архив доступен после загрузки модуля веток', 'error');
+  })();
+}
+
+/* ---------------------------------------------------------------- привязка */
 
 function bindShell() {
   const blocks = [
@@ -1507,6 +1972,9 @@ function bindShell() {
     ['economy', () => $('btn-economy')?.addEventListener('click', onEconomyClick)],
     ['curator', () => $('btn-curator')?.addEventListener('click', onCuratorClick)],
     ['clear-chat', () => $('btn-clear-chat')?.addEventListener('click', onClearChatClick)],
+    ['backup', () => $('btn-backup')?.addEventListener('click', onBackupClick)],
+    ['new-chat', () => $('btn-new-chat')?.addEventListener('click', onNewChatClick)],
+    ['archive', () => $('btn-archive')?.addEventListener('click', onArchiveClick)],
     ['hints', () => {
       document.querySelectorAll('.hint-chip[data-prompt]').forEach((chip) => {
         chip.addEventListener('click', () => {
@@ -1553,7 +2021,7 @@ async function mountModules() {
         state.tariff = tariffId;
         const session = state.sessions?.getActiveSession?.() || null;
         if (!session) return;
-        db().then(({ updateSession }) => updateSession(session.id, { mode: tariffId })).catch(() => {});
+        load('db').then(({ updateSession }) => updateSession(session.id, { mode: tariffId })).catch(() => {});
       },
       onOpenLink: (url) => openExternal(url),
       onImprove: safe(handleImprove),
@@ -1611,7 +2079,7 @@ async function mountModules() {
 async function afterImport() {
   state.gh = null;
   state.keyCache = null;
-  const { listProjects } = await db();
+  const { listProjects } = await load('db');
   const projects = await listProjects();
   if (projects.length) await activateProject(projects[0].id);
   await renderKeys();
@@ -1622,7 +2090,6 @@ async function afterImport() {
 /* ---------------------------------------------------------------- запуск */
 
 async function boot() {
-  /* 1. Оболочка: вкладки и меню — до IndexedDB, сети и модулей */
   bindShell();
 
   try {
@@ -1631,20 +2098,17 @@ async function boot() {
     console.warn('[AILimit] tabs', error);
   }
 
-  /* 2. Дополнительные модули — каждый в своём try/catch */
   await mountModules();
 
-  /* 3. Хранилище */
   try {
-    const { openDB } = await db();
+    const { openDB } = await load('db');
     await openDB();
   } catch (error) {
     showBanner(error, 'db.js (IndexedDB)');
   }
 
-  /* 4. Данные */
   try {
-    const { listProjects } = await db();
+    const { listProjects } = await load('db');
     const projects = await listProjects();
     let stored = '';
     try {

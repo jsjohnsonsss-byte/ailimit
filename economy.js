@@ -1,8 +1,8 @@
 /* =========================================================================
- * economy.js — бюджет, валюты и 4 тарифа авто-подбора AILimit
- *  • валюты RUB/USD/EUR, ручной курс, режим «цены шлюза в рублях»
- *  • справочник расценок (₽ за 1M токенов) с ручным переопределением
- *  • pre-flight прогноз стоимости шага + учёт расходов в проекте
+ * economy.js — бюджет, валюты, 4 редактируемых тарифа AILimit
+ *  • тарифы правятся пользователем: модель, цена входа/выхода, коэф. запаса
+ *  • авто-рекомендации моделей и цен под выбранный шлюз
+ *  • переопределение тарифов внутри конкретного проекта
  * ========================================================================= */
 
 import { getProject, saveProject } from './db.js';
@@ -30,21 +30,21 @@ export const TARIFFS = Object.freeze({
     id: 'expert', label: 'Знаток', icon: '🧠', order: 1,
     hint: 'основная разработка, 2–3 связанных файла',
     files: 3, reserve: 1.3, minRub: 5, maxRub: 15,
-    inputBudget: 24000, outputBudget: 10000, maxTokens: 12288,
+    inputBudget: 24000, outputBudget: 10000, maxTokens: 8192,
     models: Object.freeze(['qwen3-coder-next', 'glm-5.3']),
   }),
   pro: Object.freeze({
     id: 'pro', label: 'Профи', icon: '🛠', order: 2,
     hint: 'сложная логика и рефакторинг',
     files: 6, reserve: 1.15, minRub: 20, maxRub: 60,
-    inputBudget: 40000, outputBudget: 14000, maxTokens: 16384,
+    inputBudget: 40000, outputBudget: 14000, maxTokens: 8192,
     models: Object.freeze(['qwen4-max', 'gpt-5.4', 'gemini-3.8-flash']),
   }),
   master: Object.freeze({
     id: 'master', label: 'Мастер', icon: '👑', order: 3,
     hint: 'архитектура и сложные баги',
     files: 12, reserve: 1.05, minRub: 60, maxRub: 150,
-    inputBudget: 60000, outputBudget: 18000, maxTokens: 16384,
+    inputBudget: 60000, outputBudget: 18000, maxTokens: 8192,
     models: Object.freeze(['claude-sonnet-5.5', 'gemini-3.1-pro-preview']),
   }),
 });
@@ -58,6 +58,7 @@ export const MODEL_PRICES = Object.freeze({
   'deepseek-v4.1-reason': Object.freeze({ input: 120, output: 480 }),
   'gemini-2.5-flash-lite': Object.freeze({ input: 45, output: 180 }),
   'gemini-2.0-flash': Object.freeze({ input: 55, output: 220 }),
+  'gemini-2.5-flash': Object.freeze({ input: 55, output: 220 }),
   'glm-5.3': Object.freeze({ input: 180, output: 700 }),
   'qwen3-coder-next': Object.freeze({ input: 220, output: 880 }),
   'qwen4-max': Object.freeze({ input: 700, output: 2800 }),
@@ -75,6 +76,40 @@ export const MODEL_PRICES = Object.freeze({
 
 const FALLBACK_PRICE = Object.freeze({ input: 300, output: 1200 });
 
+/* Связки «шлюз → тариф → модель и цена», подставляются кнопкой авто-рекомендаций */
+export const PROVIDER_PRESETS = Object.freeze({
+  aitunnel: Object.freeze({
+    economy: Object.freeze({ model: 'deepseek-v4.1-flash-1017', input: 60, output: 220, reserve: 1.5 }),
+    expert: Object.freeze({ model: 'glm-5.3', input: 180, output: 700, reserve: 1.3 }),
+    pro: Object.freeze({ model: 'qwen4-max', input: 700, output: 2800, reserve: 1.15 }),
+    master: Object.freeze({ model: 'claude-sonnet-5.5', input: 1300, output: 6500, reserve: 1.05 }),
+  }),
+  polza: Object.freeze({
+    economy: Object.freeze({ model: 'deepseek-v4.1-flash-1017', input: 60, output: 220, reserve: 1.5 }),
+    expert: Object.freeze({ model: 'qwen3-coder-next', input: 220, output: 880, reserve: 1.3 }),
+    pro: Object.freeze({ model: 'qwen4-max', input: 700, output: 2800, reserve: 1.15 }),
+    master: Object.freeze({ model: 'claude-sonnet-5.5', input: 1300, output: 6500, reserve: 1.05 }),
+  }),
+  proxyapi: Object.freeze({
+    economy: Object.freeze({ model: 'gpt-4o-mini', input: 80, output: 320, reserve: 1.5 }),
+    expert: Object.freeze({ model: 'gpt-4.1', input: 1000, output: 4000, reserve: 1.3 }),
+    pro: Object.freeze({ model: 'gpt-5.4', input: 900, output: 3600, reserve: 1.15 }),
+    master: Object.freeze({ model: 'gpt-5.4', input: 900, output: 3600, reserve: 1.05 }),
+  }),
+  openrouter: Object.freeze({
+    economy: Object.freeze({ model: 'deepseek/deepseek-chat', input: 60, output: 220, reserve: 1.5 }),
+    expert: Object.freeze({ model: 'deepseek/deepseek-chat', input: 60, output: 220, reserve: 1.3 }),
+    pro: Object.freeze({ model: 'anthropic/claude-sonnet-4', input: 1200, output: 6000, reserve: 1.15 }),
+    master: Object.freeze({ model: 'anthropic/claude-sonnet-4', input: 1200, output: 6000, reserve: 1.05 }),
+  }),
+  google: Object.freeze({
+    economy: Object.freeze({ model: 'gemini-2.5-flash-lite', input: 45, output: 180, reserve: 1.5 }),
+    expert: Object.freeze({ model: 'gemini-2.5-flash', input: 55, output: 220, reserve: 1.3 }),
+    pro: Object.freeze({ model: 'gemini-3.8-flash', input: 120, output: 480, reserve: 1.15 }),
+    master: Object.freeze({ model: 'gemini-3.1-pro-preview', input: 900, output: 3600, reserve: 1.05 }),
+  }),
+});
+
 /* ------------------------------------------------------------ тарифы */
 
 export function normalizeTariff(id) {
@@ -87,22 +122,52 @@ export function normalizeTariff(id) {
   return 'expert';
 }
 
-export function tariff(id) {
-  return TARIFFS[normalizeTariff(id)];
+function pickOverride(source = {}) {
+  const out = {};
+  if (!source || typeof source !== 'object') return out;
+  const model = String(source.model || '').trim();
+  if (model) out.model = model;
+  const priceIn = Number(source.priceIn);
+  const priceOut = Number(source.priceOut);
+  if (Number.isFinite(priceIn) && priceIn >= 0) out.priceIn = priceIn;
+  if (Number.isFinite(priceOut) && priceOut >= 0) out.priceOut = priceOut;
+  const reserve = Number(source.reserve);
+  if (Number.isFinite(reserve) && reserve >= 1 && reserve <= 3) out.reserve = reserve;
+  return out;
 }
 
-export function tariffList() {
-  return TARIFF_ORDER.map((id) => TARIFFS[id]);
+export function resolveTariff(id, project = null) {
+  const key = normalizeTariff(id);
+  const base = TARIFFS[key];
+  const conf = loadSettings();
+  const globalOverride = pickOverride(conf.tariffs && conf.tariffs[key]);
+  const projectOverride = pickOverride(project && project.meta && project.meta.tariffs && project.meta.tariffs[key]);
+  const merged = { ...base, ...globalOverride, ...projectOverride };
+
+  const model = String(merged.model || base.models[0]).trim();
+  const chain = [model, ...base.models.filter((item) => item !== model)];
+  merged.model = model;
+  merged.models = chain;
+  merged.reserve = Number(merged.reserve) || base.reserve;
+  return merged;
+}
+
+export function tariff(id) {
+  return resolveTariff(id, null);
+}
+
+export function tariffList(project = null) {
+  return TARIFF_ORDER.map((id) => resolveTariff(id, project));
 }
 
 export function cheaperTariff(id) {
   const index = TARIFF_ORDER.indexOf(normalizeTariff(id));
-  return index > 0 ? TARIFFS[TARIFF_ORDER[index - 1]] : null;
+  return index > 0 ? resolveTariff(TARIFF_ORDER[index - 1]) : null;
 }
 
 export function upgradeTariff(id) {
   const index = TARIFF_ORDER.indexOf(normalizeTariff(id));
-  return index >= 0 && index < TARIFF_ORDER.length - 1 ? TARIFFS[TARIFF_ORDER[index + 1]] : null;
+  return index >= 0 && index < TARIFF_ORDER.length - 1 ? resolveTariff(TARIFF_ORDER[index + 1]) : null;
 }
 
 /* ------------------------------------------------------------ настройки */
@@ -114,6 +179,8 @@ export function defaultSettings() {
     rates: { usd: DEFAULT_RATES.usd, eur: DEFAULT_RATES.eur },
     budgetLimitRub: 1000,
     modelPrices: {},
+    tariffs: {},
+    presetProvider: 'aitunnel',
     showReserve: true,
   };
 }
@@ -129,6 +196,7 @@ export function loadSettings() {
       ...parsed,
       rates: { ...base.rates, ...(parsed?.rates || {}) },
       modelPrices: { ...(parsed?.modelPrices || {}) },
+      tariffs: { ...(parsed?.tariffs || {}) },
     };
   } catch (_) {
     return base;
@@ -136,9 +204,11 @@ export function loadSettings() {
 }
 
 export function saveSettings(patch = {}) {
-  const next = { ...loadSettings(), ...patch };
-  if (patch.rates) next.rates = { ...loadSettings().rates, ...patch.rates };
-  if (patch.modelPrices) next.modelPrices = { ...loadSettings().modelPrices, ...patch.modelPrices };
+  const current = loadSettings();
+  const next = { ...current, ...patch };
+  if (patch.rates) next.rates = { ...current.rates, ...patch.rates };
+  if (patch.modelPrices) next.modelPrices = { ...current.modelPrices, ...patch.modelPrices };
+  if (patch.tariffs) next.tariffs = { ...current.tariffs, ...patch.tariffs };
   try {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(next));
   } catch (_) { /* приватный режим */ }
@@ -156,6 +226,77 @@ export function setModelPrice(model, prices, settings = null) {
     delete next[String(model)];
   }
   return saveSettings({ modelPrices: next });
+}
+
+export function saveTariffOverride(tariffId, patch = {}) {
+  const key = normalizeTariff(tariffId);
+  const conf = loadSettings();
+  const current = { ...(conf.tariffs[key] || {}) };
+  const clean = pickOverride({ ...current, ...patch });
+
+  const model = clean.model || '';
+  if (model) {
+    const priceIn = Number(clean.priceIn);
+    const priceOut = Number(clean.priceOut);
+    if (Number.isFinite(priceIn) && Number.isFinite(priceOut)) {
+      setModelPrice(model, { input: priceIn, output: priceOut });
+    }
+  }
+
+  const tariffs = { ...conf.tariffs, [key]: clean };
+  saveSettings({ tariffs });
+  return resolveTariff(key);
+}
+
+export function clearTariffOverride(tariffId) {
+  const key = normalizeTariff(tariffId);
+  const conf = loadSettings();
+  const tariffs = { ...conf.tariffs };
+  delete tariffs[key];
+  saveSettings({ tariffs });
+  return resolveTariff(key);
+}
+
+export function autoRecommend(provider = 'aitunnel') {
+  const key = String(provider || 'aitunnel').toLowerCase();
+  const preset = PROVIDER_PRESETS[key] || PROVIDER_PRESETS.aitunnel;
+  const conf = loadSettings();
+  const tariffs = { ...conf.tariffs };
+  const prices = { ...conf.modelPrices };
+
+  TARIFF_ORDER.forEach((id) => {
+    const entry = preset[id];
+    if (!entry) return;
+    tariffs[id] = { model: entry.model, priceIn: entry.input, priceOut: entry.output, reserve: entry.reserve };
+    prices[entry.model] = { input: entry.input, output: entry.output };
+  });
+
+  saveSettings({ tariffs, modelPrices: prices, presetProvider: key });
+  return { provider: key, tariffs };
+}
+
+/* Переопределения внутри проекта */
+export async function saveProjectTariffs(projectId, tariffs = {}) {
+  const project = await getProject(projectId);
+  if (!project) return null;
+  const meta = project.meta && typeof project.meta === 'object' ? project.meta : {};
+  const merged = { ...(meta.tariffs || {}) };
+  Object.entries(tariffs).forEach(([id, patch]) => {
+    const key = normalizeTariff(id);
+    const clean = pickOverride({ ...(merged[key] || {}), ...(patch || {}) });
+    if (Object.keys(clean).length) merged[key] = clean;
+    else delete merged[key];
+  });
+  return saveProject({ id: project.id, meta: { ...meta, tariffs: merged } });
+}
+
+export async function resetProjectTariffs(projectId) {
+  const project = await getProject(projectId);
+  if (!project) return null;
+  const meta = project.meta && typeof project.meta === 'object' ? project.meta : {};
+  const next = { ...meta };
+  delete next.tariffs;
+  return saveProject({ id: project.id, meta: next });
 }
 
 /* ------------------------------------------------------------ деньги */
@@ -193,15 +334,27 @@ export function formatMoney(rub, settings = null) {
   const decimals = amount >= 100 ? 0 : currency.decimals;
   let formatted;
   try {
-    formatted = new Intl.NumberFormat('ru-RU', { minimumFractionDigits: 0, maximumFractionDigits: decimals }).format(amount);
+    formatted = new Intl.NumberFormat('ru-RU', {
+      minimumFractionDigits: 0,
+      maximumFractionDigits: decimals,
+    }).format(amount);
   } catch (_) {
     formatted = amount.toFixed(decimals).replace('.', ',');
   }
   return `${formatted} ${currency.symbol}`;
 }
 
-export function costRub({ model = '', inputTokens = 0, outputTokens = 0, settings = null } = {}) {
-  const price = priceFor(model, settings);
+export function costRub({
+  model = '', inputTokens = 0, outputTokens = 0, settings = null, tariffId = null, project = null,
+} = {}) {
+  const conf = settings || loadSettings();
+  let price = priceFor(model, conf);
+  if (tariffId) {
+    const cfg = resolveTariff(tariffId, project);
+    if (Number.isFinite(Number(cfg.priceIn)) || Number.isFinite(Number(cfg.priceOut))) {
+      price = { input: Number(cfg.priceIn) || 0, output: Number(cfg.priceOut) || 0, custom: true };
+    }
+  }
   const input = (Math.max(0, Number(inputTokens) || 0) / 1_000_000) * price.input;
   const output = (Math.max(0, Number(outputTokens) || 0) / 1_000_000) * price.output;
   return Math.round((input + output) * 100) / 100;
@@ -217,18 +370,18 @@ export function estimateTokens(text) {
   return Math.max(1, Math.ceil(cyrillic / 2.4 + rest / 3.6));
 }
 
-export function forecastOutput(tariffId, fileCount = 0) {
-  const cfg = tariff(tariffId);
+export function forecastOutput(tariffId, fileCount = 0, project = null) {
+  const cfg = resolveTariff(tariffId, project);
   const files = Math.max(1, Math.min(Number(fileCount) || cfg.files, cfg.files + 4));
   return Math.min(cfg.outputBudget, 1200 + files * Math.round(cfg.outputBudget / (cfg.files + 2)));
 }
 
-export function modelFor(tariffId, settings = null) {
-  const cfg = tariff(tariffId);
+export function modelFor(tariffId, settings = null, project = null) {
+  const cfg = resolveTariff(tariffId, project);
   const conf = settings || loadSettings();
   const custom = Object.keys(conf.modelPrices || {});
-  const hit = custom.find((id) => cfg.models.some((base) => id === base));
-  return hit || cfg.models[0];
+  const hit = custom.find((id) => id === cfg.model);
+  return hit || cfg.model;
 }
 
 /* ------------------------------------------------------------ pre-flight */
@@ -237,12 +390,14 @@ export function preflight({
   tariffId = 'expert', model = '', inputTokens = 0, outputTokens = 0,
   settings = null, project = null, files = 0,
 } = {}) {
-  const cfg = tariff(tariffId);
+  const cfg = resolveTariff(tariffId, project);
   const conf = settings || loadSettings();
-  const resolvedModel = String(model || modelFor(cfg.id, conf));
+  const resolvedModel = String(model || modelFor(cfg.id, conf, project));
   const input = Math.max(0, Math.round(Number(inputTokens) || 0));
-  const output = Math.max(0, Math.round(Number(outputTokens) || forecastOutput(cfg.id, files)));
-  const rub = costRub({ model: resolvedModel, inputTokens: input, outputTokens: output, settings: conf });
+  const output = Math.max(0, Math.round(Number(outputTokens) || forecastOutput(cfg.id, files, project)));
+  const rub = costRub({
+    model: resolvedModel, inputTokens: input, outputTokens: output, settings: conf, tariffId: cfg.id, project,
+  });
   const withReserve = Math.round(rub * cfg.reserve * 100) / 100;
   const cheaper = cheaperTariff(cfg.id);
   const budget = budgetOf(project);
@@ -250,10 +405,12 @@ export function preflight({
   let suggestion = null;
   if (withReserve > EXPENSIVE_STEP_RUB && cheaper) {
     const altRub = costRub({
-      model: modelFor(cheaper.id, conf),
+      model: modelFor(cheaper.id, conf, project),
       inputTokens: Math.min(input, cheaper.inputBudget),
       outputTokens: Math.min(output, cheaper.outputBudget),
       settings: conf,
+      tariffId: cheaper.id,
+      project,
     });
     const altReserve = Math.round(altRub * cheaper.reserve * 100) / 100;
     suggestion = {
@@ -315,7 +472,7 @@ export async function recordSpend(projectId, { rub = 0, kind = 'step' } = {}) {
   const project = await getProject(projectId);
   if (!project) return null;
   const meta = project.meta && typeof project.meta === 'object' ? project.meta : {};
-  const economy = meta.economy && typeof project.meta?.economy === 'object' ? project.meta.economy : {};
+  const economy = meta.economy && typeof meta.economy === 'object' ? meta.economy : {};
   const next = {
     ...economy,
     spentRub: Math.round(((Number(economy.spentRub) || 0) + amount) * 100) / 100,

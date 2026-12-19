@@ -16,66 +16,187 @@ concurrency:
   group: apk-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  NODE_VERSION: '20'
+  JAVA_VERSION: '17'
+  ANDROID_SDK_PLATFORM: 'android-34'
+  ANDROID_BUILD_TOOLS: '34.0.0'
+  ANDROID_CMDLINE_TOOLS_ZIP: 'https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip'
+
 jobs:
   build-apk:
     name: Assemble Debug APK
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 20
+      - name: Setup Node.js ${{ env.NODE_VERSION }}
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: ${{ env.NODE_VERSION }}
 
-      - name: Setup Java 17
+      - name: Setup Java ${{ env.JAVA_VERSION }}
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '17'
+          java-version: ${{ env.JAVA_VERSION }}
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Verify toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --version
+          npm --version
+          java -version
+          javac -version
+          echo "JAVA_HOME=$JAVA_HOME"
 
-      - name: Install dependencies
+      - name: Cache Android SDK
+        uses: actions/cache@v4
+        with:
+          path: ~/android-sdk
+          key: android-sdk-${{ runner.os }}-${{ env.ANDROID_SDK_PLATFORM }}-${{ env.ANDROID_BUILD_TOOLS }}-v1
+
+      # ВАЖНО: setup-android@v3 убран — он конфликтует с предустановленным
+      # SDK в /usr/local/lib/android/sdk (cmdline-tools 16.0) и падает с exit 1.
+      # Ставим чистый SDK в $HOME/android-sdk, куда у раннера точно есть права.
+      - name: Install Android SDK (без setup-android)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SDK_ROOT="$HOME/android-sdk"
+          mkdir -p "$SDK_ROOT/cmdline-tools"
+
+          if [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            echo "cmdline-tools найдены в кеше"
+          else
+            echo "Скачиваю Android command-line tools..."
+            rm -rf "$SDK_ROOT/cmdline-tools/latest" /tmp/cmdline-tools /tmp/cmdline-tools.zip
+            curl -fsSL --retry 3 --retry-delay 2 "$ANDROID_CMDLINE_TOOLS_ZIP" -o /tmp/cmdline-tools.zip
+            ls -la /tmp/cmdline-tools.zip
+            mkdir -p /tmp/cmdline-tools
+            unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-tools
+            mv /tmp/cmdline-tools/cmdline-tools "$SDK_ROOT/cmdline-tools/latest"
+          fi
+
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          chmod +x "$SDKMANAGER"
+          "$SDKMANAGER" --version
+
+          echo "Принимаю лицензии..."
+          yes 2>/dev/null | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1 || true
+
+          echo "Устанавливаю пакеты..."
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
+            "platform-tools" \
+            "platforms;${ANDROID_SDK_PLATFORM}" \
+            "build-tools;${ANDROID_BUILD_TOOLS}"
+
+          ls -la "$SDK_ROOT"
+          ls -la "$SDK_ROOT/platforms"
+          ls -la "$SDK_ROOT/build-tools"
+
+          {
+            echo "ANDROID_SDK_ROOT=$SDK_ROOT"
+            echo "ANDROID_HOME=$SDK_ROOT"
+          } >> "$GITHUB_ENV"
+
+          {
+            echo "$SDK_ROOT/cmdline-tools/latest/bin"
+            echo "$SDK_ROOT/platform-tools"
+          } >> "$GITHUB_PATH"
+
+      - name: Install npm dependencies
+        shell: bash
         run: npm install --no-audit --no-fund
 
       - name: Assemble web assets into www
+        shell: bash
         run: |
           set -euo pipefail
           rm -rf www
           mkdir -p www
-          cp -f index.html www/
-          cp -f styles.css www/
-          if [ -d assets ]; then cp -rf assets www/; fi
-          if [ -d public ]; then cp -rf public/. www/; fi
-          find . -maxdepth 1 -type f -name '*.js' -exec cp -f {} www/ \;
+          for src in index.html styles.css app.js db.js net.js github.js ai.js parser.js chat-ui.js sessions.js modals.js onboarding.js; do
+            if [ -f "$src" ]; then
+              cp -f "$src" www/
+            else
+              echo "::notice::пропущен $src (файла ещё нет в репозитории)"
+            fi
+          done
+          for dir in assets public icons; do
+            if [ -d "$dir" ]; then
+              cp -rf "$dir/." www/
+            fi
+          done
           echo "--- www ---"
           ls -la www
 
       - name: Add or sync Android platform
+        shell: bash
         run: |
+          set -euo pipefail
           npx cap add android || npx cap sync android
           npx cap sync android
 
+          echo "sdk.dir=$ANDROID_SDK_ROOT" > android/local.properties
+          cat android/local.properties
+
+          touch android/gradle.properties
+          grep -q '^org.gradle.jvmargs' android/gradle.properties 2>/dev/null \
+            || printf 'org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8\n' >> android/gradle.properties
+          grep -q '^org.gradle.daemon' android/gradle.properties 2>/dev/null \
+            || printf 'org.gradle.daemon=false\n' >> android/gradle.properties
+          grep -q '^android.useAndroidX' android/gradle.properties 2>/dev/null \
+            || printf 'android.useAndroidX=true\n' >> android/gradle.properties
+          cat android/gradle.properties
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('android/gradle/wrapper/gradle-wrapper.properties', 'android/**/*.gradle') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
       - name: Build Debug APK
         working-directory: android
+        shell: bash
+        env:
+          GRADLE_OPTS: >-
+            -Dorg.gradle.daemon=false
+            -Dorg.gradle.internal.http.connectionTimeout=120000
+            -Dorg.gradle.internal.http.socketTimeout=120000
         run: |
+          set -euo pipefail
           chmod +x ./gradlew
+          ./gradlew --version
           ./gradlew assembleDebug --no-daemon --stacktrace --warning-mode=summary
 
-      - name: Show APK info
-        if: always()
+      - name: Collect APK
+        shell: bash
         run: |
-          ls -la android/app/build/outputs/apk/debug/ || true
+          set -euo pipefail
+          SRC_DIR="android/app/build/outputs/apk/debug"
+          ls -la "$SRC_DIR" || true
+          APK="$(find "$SRC_DIR" -maxdepth 1 -type f -name '*.apk' | head -n 1)"
+          if [ -z "$APK" ]; then
+            echo "::error::APK не найден в $SRC_DIR"
+            exit 1
+          fi
+          mkdir -p dist
+          cp -f "$APK" "dist/AILimit-${GITHUB_SHA::7}-debug.apk"
+          ls -la dist
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: AILimit-debug-apk
-          path: android/app/build/outputs/apk/debug/*.apk
+          path: dist/*.apk
           if-no-files-found: error
           retention-days: 30

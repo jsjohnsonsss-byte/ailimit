@@ -11,6 +11,84 @@
   <meta name="format-detection" content="telephone=no" />
   <meta name="description" content="AILimit — автономный AI-ассистент разработчика с прямым управлением GitHub API" />
   <title>AILimit</title>
+
+  <script>
+    (function () {
+      var shown = 0;
+
+      function asText(value) {
+        try {
+          if (typeof value === 'string') return value;
+          if (value && value.stack) return String(value.stack);
+          if (value && value.message) return String(value.message);
+          return String(value);
+        } catch (error) {
+          return 'Неизвестная ошибка';
+        }
+      }
+
+      function draw(kind, message, where) {
+        if (shown >= 3) return;
+        shown += 1;
+        var host = document.body || document.documentElement;
+        var box = document.createElement('div');
+        box.setAttribute('role', 'alert');
+        box.style.cssText = 'position:fixed;left:8px;right:8px;top:calc(env(safe-area-inset-top, 0px) + 8px);z-index:9999;'
+          + 'padding:10px 12px;border-radius:12px;border:1px solid rgba(239,68,68,.65);background:#1B0F12;color:#FFD7D7;'
+          + 'font:12px/1.45 -apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;box-shadow:0 10px 30px rgba(0,0,0,.55);'
+          + 'pointer-events:auto;';
+        var head = document.createElement('div');
+        head.style.cssText = 'display:flex;align-items:center;gap:8px;justify-content:space-between;';
+        var title = document.createElement('strong');
+        title.textContent = kind;
+        var close = document.createElement('button');
+        close.type = 'button';
+        close.textContent = 'Закрыть';
+        close.style.cssText = 'border:1px solid rgba(239,68,68,.5);background:transparent;color:#FFD7D7;'
+          + 'border-radius:8px;padding:3px 8px;font-size:11px;';
+        close.addEventListener('click', function () { box.remove(); });
+        head.appendChild(title);
+        head.appendChild(close);
+        var body = document.createElement('p');
+        body.style.cssText = 'margin:6px 0 0;white-space:pre-wrap;word-break:break-word;max-height:38vh;overflow:auto;'
+          + 'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;';
+        body.textContent = String(message || '') + (where ? '\n' + where : '');
+        box.appendChild(head);
+        box.appendChild(body);
+        host.appendChild(box);
+      }
+
+      window.__ailimitBanner = draw;
+
+      window.onerror = function (message, source, line, column, error) {
+        draw(
+          'AILimit: ошибка выполнения',
+          asText(error || message),
+          source ? source + ':' + line + ':' + column : '',
+        );
+        return false;
+      };
+
+      window.addEventListener('unhandledrejection', function (event) {
+        var reason = event && event.reason;
+        draw('AILimit: необработанный сбой', asText(reason), '');
+      });
+
+      window.addEventListener('load', function () {
+        setTimeout(function () {
+          if (!window.__ailimitReady) {
+            draw(
+              'AILimit: app.js не запустился',
+              'Модуль app.js не выполнился — почти всегда это ошибка импорта ES-модуля (несуществующее имя экспорта) или синтаксическая ошибка. '
+                + 'Подключите телефон по chrome://inspect и посмотрите первую красную строку в консоли.',
+              '',
+            );
+          }
+        }, 5000);
+      });
+    })();
+  </script>
+
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -143,8 +221,8 @@
 
 </div>
 
-<div class="drawer-backdrop" id="drawer-backdrop" data-close-drawer hidden></div>
-<aside class="drawer" id="drawer" aria-label="Боковое меню" aria-hidden="true">
+<div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
+<aside class="drawer" id="drawer" aria-label="Боковое меню" aria-hidden="true" hidden>
   <div class="drawer-head">
     <div class="drawer-brand">
       <span class="drawer-logo">AI</span>
@@ -178,7 +256,7 @@
 
   <div class="drawer-foot">
     <span id="drawer-project-label">проект не выбран</span>
-    <span class="drawer-ver">v1.1.0</span>
+    <span class="drawer-ver">v1.1.1</span>
   </div>
 </aside>
 
@@ -199,7 +277,7 @@
   </footer>
 </section>
 
-<div class="modal-host" id="modal-host" hidden>
+<div class="modal-host" id="modal-host" aria-hidden="true" hidden>
   <div class="modal-backdrop" id="modal-backdrop" data-close-modal></div>
   <div class="modal-sheet" role="dialog" aria-modal="true" aria-labelledby="modal-title">
     <div class="modal-head">
@@ -207,7 +285,7 @@
       <button type="button" class="icon-btn" id="modal-close" aria-label="Закрыть" data-close-modal>✕</button>
     </div>
     <div class="modal-body" id="modal-body"></div>
-    <div class="modal-actions" id="modal-actions"></div>
+    <div class="modal-actions" id="modal-actions" hidden></div>
   </div>
 </div>
 

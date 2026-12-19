@@ -1,20 +1,76 @@
 /* =========================================================================
- * modals.js — окна AILimit: память проекта, файлы, бэкап
+ * modals.js — окна AILimit: память проекта, файлы, новый файл, бэкап
  * ========================================================================= */
 
 import { exportAll, importAll } from './db.js';
 import { GitHubClient } from './github.js';
+import { sanitizePath } from './parser.js';
 
 const $ = (id) => document.getElementById(id);
 const KDF_ITERATIONS = 150000;
 const enc = new TextEncoder();
 const dec = new TextDecoder();
+
 const MEMORY_FILES = [
-  { path: 'ARCHITECTURE.md', label: 'Карта проекта', hint: 'структура модулей и связи' },
-  { path: 'DEVLOG.md', label: 'Журнал', hint: 'что сделано и что осталось' },
+  { path: 'ARCHITECTURE.md', label: 'Карта', hint: 'структура модулей и связи' },
+  { path: 'DEVLOG.md', label: 'Журнал', hint: 'что сделано и что дальше' },
+  { path: '.ai-rules.md', label: 'Правила', hint: 'лимиты массы файлов и запреты' },
 ];
 
 let current = null;
+
+/* ------------------------------------------------------------ шаблоны */
+
+function architectureTemplate() {
+  return [
+    '# ARCHITECTURE', '',
+    '## Карта модулей', '',
+    '| Файл | Роль |',
+    '| --- | --- |',
+    '| ARCHITECTURE.md | карта проекта и связи модулей |',
+    '| DEVLOG.md | журнал решений и задач |',
+    '| .ai-rules.md | правила разработки для ассистента |', '',
+    '## Связи', '',
+    'Зависимости записываются стрелками: модуль A → модуль B.', '',
+    '## Дисциплина', '',
+    '- Новый модуль попадает в таблицу в том же коммите, где появился.',
+    '- Изменение структуры фиксируется здесь, а не только в чате.', '',
+  ].join('\n');
+}
+
+function devlogTemplate() {
+  return [
+    '# DEVLOG', '',
+    'Формат строки: дата · что сделано · что дальше.', '',
+    `- ${new Date().toISOString().slice(0, 10)} · инициализация журнала · следующий шаг: первый модуль`, '',
+  ].join('\n');
+}
+
+function rulesTemplate() {
+  return [
+    '# Правила разработки', '',
+    '## Масса модулей',
+    '- Целевой размер файла: 250–450 строк.',
+    '- Сложные системы: до 650 строк, если модуль нельзя разделить без потери связности.',
+    '- Файл длиннее 650 строк разбивается на модули в том же коммите.', '',
+    '## Запреты',
+    '- Никаких сокращений и пометок «остальной код без изменений»: файл возвращается целиком.',
+    '- Никаких заглушек, TODO вместо реализации, мнимых функций и пустых обработчиков.',
+    '- Нельзя удалять публичные экспорты без замены и записи в DEVLOG.md.', '',
+    '## Дисциплина изменений',
+    '- Каждый коммит сопровождается строкой в DEVLOG.md.',
+    '- Изменение структуры проекта отражается в ARCHITECTURE.md.', '',
+  ].join('\n');
+}
+
+function templateFor(path) {
+  if (path === 'ARCHITECTURE.md') return architectureTemplate();
+  if (path === 'DEVLOG.md') return devlogTemplate();
+  if (path === '.ai-rules.md') return rulesTemplate();
+  return '';
+}
+
+/* ------------------------------------------------------------ утилиты */
 
 function node(tag, className, text) {
   const element = document.createElement(tag);
@@ -113,6 +169,11 @@ async function deliverFile(name, text) {
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
+async function resolveClient(projectId, client) {
+  if (client) return client;
+  return GitHubClient.fromProject(projectId);
+}
+
 /* ------------------------------------------------------------ базовое окно */
 
 export function closeModal() {
@@ -163,7 +224,7 @@ export function openModal(config = {}) {
           : kind === 'ghost'
             ? 'ghost-btn'
             : 'ctrl-btn';
-      actionsEl.appendChild(button(className, action.label || 'OK', async () => {
+      const element = button(className, action.label || 'OK', async () => {
         try {
           await action.onClick?.({ close, body: bodyEl, setActions });
         } catch (error) {
@@ -171,7 +232,8 @@ export function openModal(config = {}) {
           return;
         }
         if (action.close !== false) close();
-      }));
+      });
+      actionsEl.appendChild(element);
     });
   }
 
@@ -270,35 +332,84 @@ export async function openMemorySheet(options = {}) {
     toast('Сначала выберите проект', 'error');
     return null;
   }
+
   const sheet = openModal({
     title: 'Память проекта',
-    render(body) { body.appendChild(node('p', 'panel-path', 'Читаю ARCHITECTURE.md и DEVLOG.md из GitHub…')); },
+    render(body) { body.appendChild(node('p', 'panel-path', 'Читаю ARCHITECTURE.md, DEVLOG.md и .ai-rules.md…')); },
   });
   if (!sheet) return null;
 
-  let gh = client;
-  if (!gh) {
-    try {
-      gh = await GitHubClient.fromProject(projectId);
-    } catch (error) {
-      sheet.body.replaceChildren(node('p', 'field__hint', error?.message || 'Нет доступа к GitHub'));
-      return sheet;
+  let gh = null;
+  try {
+    gh = await resolveClient(projectId, client);
+  } catch (error) {
+    sheet.body.replaceChildren(node('p', 'field__hint', error?.message || 'Нет доступа к GitHub'));
+    return sheet;
+  }
+
+  const rows = [];
+  if (typeof gh.getMemoryFiles === 'function') {
+    const loaded = await gh.getMemoryFiles();
+    loaded.forEach((row) => rows.push({ ...row }));
+  } else {
+    for (const file of MEMORY_FILES) {
+      let content = null;
+      try { content = await gh.readFile(file.path); } catch (_) { content = null; }
+      rows.push({ path: file.path, exists: typeof content === 'string', content: content || '', sha: null });
     }
   }
 
-  const loaded = {};
-  for (const file of MEMORY_FILES) {
-    try {
-      loaded[file.path] = (await gh.readFile(file.path)) || '';
-    } catch (_) {
-      loaded[file.path] = '';
-    }
-  }
-
-  let activePath = MEMORY_FILES[0].path;
+  let activePath = rows[0]?.path || MEMORY_FILES[0].path;
   let area = null;
   let sync = () => {};
   const tabRow = node('div', 'mode-switch');
+  tabRow.style.marginBottom = '8px';
+  tabRow.style.flexWrap = 'wrap';
+
+  const currentRow = () => rows.find((row) => row.path === activePath) || rows[0];
+
+  const draw = () => {
+    tabRow.replaceChildren();
+    MEMORY_FILES.forEach((file) => {
+      const row = rows.find((item) => item.path === file.path);
+      const label = `${file.label}${row && row.exists ? '' : ' +'}`;
+      const tab = node('button', `mode-btn${file.path === activePath ? ' is-active' : ''}`, label);
+      tab.type = 'button';
+      tab.title = row && row.exists ? file.path : `${file.path} — будет создан`;
+      tab.addEventListener('click', () => { sync(); activePath = file.path; draw(); });
+      tabRow.appendChild(tab);
+    });
+
+    sheet.body.replaceChildren(tabRow);
+
+    const row = currentRow();
+    const meta = MEMORY_FILES.find((file) => file.path === activePath) || MEMORY_FILES[0];
+    const hint = node('p', 'field__hint', row?.exists
+      ? `${meta.path} · ${meta.hint}`
+      : `${meta.path} ещё не создан — сохранение создаст его в GitHub`);
+    hint.style.margin = '0 0 8px';
+    if (row && !row.exists) hint.style.color = 'var(--warn)';
+    sheet.body.appendChild(hint);
+
+    const wrap = node('div', 'field');
+    wrap.appendChild(node('label', '', meta.path));
+    area = node('textarea');
+    area.rows = 14;
+    area.spellcheck = false;
+    area.style.minHeight = '220px';
+    area.style.fontFamily = 'var(--mono)';
+    area.style.fontSize = '12.5px';
+    area.value = row?.content || templateFor(activePath);
+    wrap.appendChild(area);
+    sheet.body.appendChild(wrap);
+
+    sync = () => {
+      if (!area) return;
+      const target = currentRow();
+      if (target) target.content = area.value;
+    };
+    sheet.setActions(actions());
+  };
 
   const actions = () => ([
     { id: 'close', label: 'Закрыть', kind: 'ghost' },
@@ -309,16 +420,25 @@ export async function openMemorySheet(options = {}) {
       close: false,
       onClick: async () => {
         sync();
-        const path = activePath;
-        const content = loaded[path] || '';
+        const target = currentRow();
+        if (!target) return;
+        const path = target.path;
+        const content = String(target.content || '');
         if (!content.trim()) {
           toast('Пустой файл не сохраняю', 'error');
           return;
         }
         try {
           const result = await gh.writeFile(path, content, `docs: обновление ${path}`);
-          loaded[path] = content;
-          toast(`Сохранено · ${String(result.commitSha || '').slice(0, 7)}`, 'ok');
+          const row = rows.find((item) => item.path === path);
+          if (row) {
+            row.content = content;
+            row.exists = true;
+            row.sha = null;
+          }
+          const sha = String(result.commitSha || '').slice(0, 7);
+          toast(sha ? `Сохранено · ${sha}` : 'Сохранено в GitHub', 'ok');
+          draw();
           if (typeof onSaved === 'function') onSaved({ path, content, commitSha: result.commitSha });
         } catch (error) {
           toast(error?.message || 'Не удалось сохранить', 'error');
@@ -326,37 +446,6 @@ export async function openMemorySheet(options = {}) {
       },
     },
   ]);
-
-  const draw = () => {
-    tabRow.replaceChildren();
-    MEMORY_FILES.forEach((file) => {
-      const tab = node('button', `mode-btn${file.path === activePath ? ' is-active' : ''}`, file.label);
-      tab.type = 'button';
-      tab.addEventListener('click', () => { sync(); activePath = file.path; draw(); });
-      tabRow.appendChild(tab);
-    });
-
-    const entry = MEMORY_FILES.find((file) => file.path === activePath) || MEMORY_FILES[0];
-    sheet.body.replaceChildren(tabRow);
-    const hint = node('p', 'field__hint', `${entry.path} · ${entry.hint}`);
-    hint.style.margin = '8px 0';
-    sheet.body.appendChild(hint);
-
-    const wrap = node('div', 'field');
-    wrap.appendChild(node('label', '', entry.path));
-    area = node('textarea');
-    area.rows = 12;
-    area.spellcheck = false;
-    area.style.minHeight = '200px';
-    area.style.fontFamily = 'var(--mono)';
-    area.style.fontSize = '12.5px';
-    area.value = loaded[activePath] || '';
-    wrap.appendChild(area);
-    sheet.body.appendChild(wrap);
-
-    sync = () => { if (area) loaded[activePath] = area.value; };
-    sheet.setActions(actions());
-  };
 
   draw();
   return sheet;
@@ -370,30 +459,32 @@ export async function openFilesPicker(options = {}) {
     toast('Сначала выберите проект', 'error');
     return null;
   }
+
   const sheet = openModal({
     title: 'Файлы проекта',
     render(body) { body.appendChild(node('p', 'panel-path', 'Загружаю дерево репозитория…')); },
   });
   if (!sheet) return null;
 
-  let gh = client;
-  if (!gh) {
-    try {
-      gh = await GitHubClient.fromProject(projectId);
-    } catch (error) {
-      sheet.body.replaceChildren(node('p', 'field__hint', error?.message || 'Нет доступа к GitHub'));
-      return sheet;
-    }
+  let gh = null;
+  try {
+    gh = await resolveClient(projectId, client);
+  } catch (error) {
+    sheet.body.replaceChildren(node('p', 'field__hint', error?.message || 'Нет доступа к GitHub'));
+    return sheet;
   }
 
   let paths = [];
   try {
-    const tree = await gh.getTree();
-    paths = tree
-      .map((entry) => entry.path)
-      .filter((path) => path && !/^(node_modules|\.git|android|dist)\//.test(path));
+    paths = await gh.listAllPaths();
   } catch (error) {
     sheet.body.replaceChildren(node('p', 'field__hint', error?.message || 'Не удалось получить дерево'));
+    return sheet;
+  }
+
+  if (!paths.length) {
+    sheet.body.replaceChildren(node('p', 'field__hint', 'Репозиторий пуст — сначала создайте файлы памяти или новый файл.'));
+    sheet.setActions([{ id: 'cancel', label: 'Закрыть', kind: 'ghost' }]);
     return sheet;
   }
 
@@ -453,11 +544,85 @@ export async function openFilesPicker(options = {}) {
   return sheet;
 }
 
+/* ------------------------------------------------------------ новый файл */
+
+export async function openFileCreate(options = {}) {
+  const { projectId = '', client = null, toast = toastDefault, onCreated = null } = options;
+  if (!projectId) {
+    toast('Сначала выберите проект', 'error');
+    return null;
+  }
+
+  const sheet = openModal({
+    title: 'Новый файл',
+    render(body) {
+      const pathField = node('div', 'field');
+      pathField.appendChild(node('label', '', 'Путь в репозитории'));
+      const pathInput = node('input');
+      pathInput.type = 'text';
+      pathInput.placeholder = 'README.md или src/index.js';
+      pathInput.spellcheck = false;
+      pathField.appendChild(pathInput);
+      pathField.appendChild(node('p', 'field__hint', 'Полный путь от корня репозитория, без ведущего слэша.'));
+      body.appendChild(pathField);
+
+      const contentField = node('div', 'field');
+      contentField.appendChild(node('label', '', 'Содержимое'));
+      const area = node('textarea');
+      area.rows = 12;
+      area.spellcheck = false;
+      area.placeholder = '# Новый файл\n\nПолный текст без сокращений.';
+      area.style.minHeight = '200px';
+      area.style.fontFamily = 'var(--mono)';
+      area.style.fontSize = '12.5px';
+      contentField.appendChild(area);
+      body.appendChild(contentField);
+
+      body._path = pathInput;
+      body._content = area;
+      setTimeout(() => pathInput.focus(), 80);
+    },
+    actions: [
+      { id: 'cancel', label: 'Отмена', kind: 'ghost' },
+      {
+        id: 'create',
+        label: 'Создать и запушить в GitHub',
+        kind: 'primary',
+        close: false,
+        onClick: async ({ body }) => {
+          const rawPath = String(body._path?.value || '').trim();
+          const content = String(body._content?.value ?? '');
+          const path = sanitizePath(rawPath);
+          if (!path) throw new Error('Укажите корректный путь файла');
+          if (!content.trim()) throw new Error('Содержимое пустое — нечего пушить');
+
+          let gh = null;
+          try {
+            gh = await resolveClient(projectId, client);
+          } catch (error) {
+            throw new Error(error?.message || 'Нет доступа к GitHub');
+          }
+
+          const result = await gh.commitEntries([{ path, content }], {
+            message: `feat: добавление ${path}`,
+            reason: 'manual-create',
+          });
+          const sha = String(result.commitSha || '').slice(0, 7);
+          toast(sha ? `Файл ${path} запушен · ${sha}` : `Файл ${path} запушен`, 'ok');
+          if (typeof onCreated === 'function') onCreated({ path, content, commit: result });
+          sheet.close();
+        },
+      },
+    ],
+  });
+  return sheet;
+}
+
 /* ------------------------------------------------------------ бэкап */
 
 export function openBackup(options = {}) {
   const { toast = toastDefault, onImported = null } = options;
-  const sheet = openModal({
+  return openModal({
     title: 'Бэкап',
     render(body) {
       const exportField = node('div', 'field');
@@ -468,6 +633,7 @@ export function openBackup(options = {}) {
       password.autocomplete = 'new-password';
       exportField.appendChild(password);
       exportField.appendChild(node('p', 'field__hint', 'PBKDF2 (150 000 итераций) + AES-GCM. Без пароля ключи лежат открыто.'));
+
       const exportBtn = button('send-btn', 'Скачать JSON', async () => {
         const label = exportBtn.textContent;
         try {
@@ -500,11 +666,13 @@ export function openBackup(options = {}) {
       fileInput.type = 'file';
       fileInput.accept = 'application/json,.json';
       importField.appendChild(fileInput);
+
       const importPassword = node('input');
       importPassword.type = 'password';
       importPassword.placeholder = 'Пароль (если файл зашифрован)';
       importPassword.autocomplete = 'current-password';
       importField.appendChild(importPassword);
+
       const replaceRow = node('label', 'field__hint', '');
       const replace = node('input');
       replace.type = 'checkbox';
@@ -535,7 +703,6 @@ export function openBackup(options = {}) {
           await importAll(payload, { replace: Boolean(replace.checked) });
           if (typeof onImported === 'function') onImported(payload);
           toast('Импорт завершён', 'ok');
-          sheet.close();
         } catch (error) {
           toast(error?.message || 'Импорт не удался', 'error');
         } finally {
@@ -549,7 +716,6 @@ export function openBackup(options = {}) {
       body.appendChild(importField);
     },
   });
-  return sheet;
 }
 
 /* ------------------------------------------------------------ монтаж */
@@ -565,10 +731,38 @@ export function mountModals(options = {}) {
       toast('Сначала выберите проект', 'error');
       return;
     }
-    openMemorySheet({ projectId, client: getClient(), toast, onSaved: options.onMemorySaved });
+    openMemorySheet({
+      projectId,
+      client: getClient(),
+      toast,
+      onSaved: (event) => {
+        if (typeof options.onMemorySaved === 'function') options.onMemorySaved(event);
+      },
+    });
   });
 
   $('btn-backup')?.addEventListener('click', () => openBackup({ toast, onImported: options.onImported }));
+
+  const fileActions = document.querySelector('#panel-files .panel-actions');
+  if (fileActions && !$('btn-create-file')) {
+    const createBtn = button('ghost-btn', '+ Новый файл', () => {
+      const projectId = getProjectId();
+      if (!projectId) {
+        toast('Сначала выберите проект', 'error');
+        return;
+      }
+      openFileCreate({
+        projectId,
+        client: getClient(),
+        toast,
+        onCreated: (event) => {
+          if (typeof options.onFileCreated === 'function') options.onFileCreated(event);
+        },
+      });
+    });
+    createBtn.id = 'btn-create-file';
+    fileActions.insertBefore(createBtn, fileActions.firstChild);
+  }
 
   return {
     openModal,
@@ -577,6 +771,7 @@ export function mountModals(options = {}) {
     promptDialog,
     openMemorySheet,
     openFilesPicker,
+    openFileCreate,
     openBackup,
   };
 }

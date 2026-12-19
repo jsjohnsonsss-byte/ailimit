@@ -1,6 +1,9 @@
 /* =========================================================================
  * db.js — локальное хранилище AILimit (IndexedDB, без внешних зависимостей)
  * Сущности: keys / projects / sessions / messages / snapshots
+ *  • keys.meta.options  — тонкие параметры API (max_tokens, temperature, …)
+ *  • keys.meta.models   — модели 4 тарифов на уровне шлюза
+ *  • projects.meta.tariffs / meta.models — переопределения под проект
  * ========================================================================= */
 
 export const DB_NAME = 'ailimit';
@@ -26,6 +29,10 @@ export function uid(prefix = 'id') {
 
 function normalizePreset(preset) {
   return PRESETS.includes(preset) ? preset : 'standard';
+}
+
+function asObject(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
 }
 
 const byNewest = (a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0);
@@ -190,11 +197,19 @@ export async function saveKey(input = {}) {
     note: String(input.note ?? existing?.note ?? ''),
     value,
     enabled: input.enabled ?? existing?.enabled ?? true,
+    meta: input.meta !== undefined ? asObject(input.meta) : asObject(existing?.meta),
     createdAt: existing?.createdAt || now(),
     updatedAt: now(),
   };
 
   return put(STORE.KEYS, record);
+}
+
+export async function patchKeyMeta(id, patch = {}) {
+  const existing = await getKey(id);
+  if (!existing) throw new Error('Ключ не найден');
+  const meta = { ...asObject(existing.meta), ...asObject(patch) };
+  return put(STORE.KEYS, { ...existing, meta, updatedAt: now() });
 }
 
 export async function deleteKey(id) {
@@ -240,13 +255,20 @@ export async function saveProject(input = {}) {
     ghKeyId: input.ghKeyId !== undefined ? input.ghKeyId : (existing?.ghKeyId ?? null),
     preset: normalizePreset(input.preset ?? existing?.preset),
     pagesUrl: String(input.pagesUrl ?? existing?.pagesUrl ?? '').trim(),
-    meta: input.meta ?? existing?.meta ?? {},
+    meta: input.meta !== undefined ? asObject(input.meta) : asObject(existing?.meta),
     createdAt: existing?.createdAt || now(),
     updatedAt: now(),
   };
   record.ownerRepo = `${owner}/${repo}`.toLowerCase();
 
   return put(STORE.PROJECTS, record);
+}
+
+export async function patchProjectMeta(id, patch = {}) {
+  const existing = await getProject(id);
+  if (!existing) throw new Error('Проект не найден');
+  const meta = { ...asObject(existing.meta), ...asObject(patch) };
+  return put(STORE.PROJECTS, { ...existing, meta, updatedAt: now() });
 }
 
 export async function deleteProject(id) {
@@ -279,10 +301,11 @@ export async function createSession(projectId, payload = {}) {
     id: uid('ses'),
     projectId,
     title: String(payload.title || 'Новый чат').trim() || 'Новый чат',
-    mode: payload.mode === 'master' ? 'master' : 'economy',
+    mode: ['economy', 'expert', 'pro', 'master'].includes(payload.mode) ? payload.mode : 'expert',
     model: String(payload.model || ''),
     messageCount: 0,
     pinned: Boolean(payload.pinned),
+    meta: asObject(payload.meta),
     createdAt: now(),
     updatedAt: now(),
   };
@@ -315,7 +338,7 @@ export async function updateSession(id, patch = {}) {
     createdAt: existing.createdAt,
     updatedAt: now(),
   };
-  if (patch.mode && patch.mode !== 'master' && patch.mode !== 'economy') next.mode = existing.mode;
+  if (patch.meta !== undefined) next.meta = asObject(patch.meta);
 
   return put(STORE.SESSIONS, next);
 }
@@ -388,7 +411,13 @@ export async function updateMessage(id, patch = {}) {
   const existing = await getMessage(id);
   if (!existing) throw new Error('Сообщение не найдено');
 
-  const next = { ...existing, ...patch, id: existing.id, sessionId: existing.sessionId, createdAt: existing.createdAt };
+  const next = {
+    ...existing,
+    ...patch,
+    id: existing.id,
+    sessionId: existing.sessionId,
+    createdAt: existing.createdAt,
+  };
   return put(STORE.MESSAGES, next);
 }
 

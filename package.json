@@ -1,27 +1,25 @@
 {
-  "name": "ailimit-app",
+  "name": "ailimit",
   "version": "1.0.0",
-  "description": "Mobile AI assistant developer for Android APK",
-  "main": "index.js",
+  "private": true,
+  "description": "AILimit — автономный AI-ассистент разработчика с прямым управлением GitHub API",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=18.0.0"
+  },
   "scripts": {
-    "build": "npm run capacitor:sync",
-    "capacitor:sync": "npx cap sync",
-    "capacitor:build": "npx cap build android",
-    "dev": "npx serve -s ."
+    "serve": "npx --yes http-server www -p 8080 -c-1",
+    "cap:add": "npx cap add android",
+    "cap:sync": "npx cap sync android",
+    "cap:open": "npx cap open android",
+    "android:debug": "cd android && ./gradlew assembleDebug"
   },
   "dependencies": {
-    "@capacitor/android": "^5.0.0",
-    "@capacitor/core": "^5.0.0",
-    "@capacitor/cli": "^5.0.0",
-    "@capacitor/http": "^5.0.0"
+    "@capacitor/android": "^6.1.2",
+    "@capacitor/core": "^6.1.2"
   },
   "devDependencies": {
-    "serve": "^14.0.0"
-  },
-  "engines": {
-    "node": ">=24.0.0",
-    "npm": ">=9.0.0"
-  },
-  "author": "AILimit Team",
-  "license": "MIT"
+    "@capacitor/cli": "^6.1.2"
+  }
 }

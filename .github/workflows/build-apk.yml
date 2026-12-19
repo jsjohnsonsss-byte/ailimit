@@ -56,7 +56,7 @@ jobs:
           javac -version
           echo "JAVA_HOME=$JAVA_HOME"
           echo "--- файлы репозитория ---"
-          find . -maxdepth 1 -type f | sort
+          find . -maxdepth 1 -type f | sort || true
 
       - name: Cache Android SDK
         uses: actions/cache@v4
@@ -143,71 +143,117 @@ jobs:
             --exclude='./.vscode' \
             . | tar -xf - -C www
 
-          # метаданные сборки в веб-корне не нужны приложению
           rm -f www/package.json www/package-lock.json www/capacitor.config.json \
                 www/capacitor.config.ts www/.gitignore www/.gitattributes
 
           echo "--- содержимое www ---"
-          find www -maxdepth 2 -type f | sort
+          find www -maxdepth 2 -type f | sort || true
           echo "--- размер www ---"
-          du -sh www
+          du -sh www || true
 
-          # 1. Каждый .js/.html/.css из корня обязан оказаться в www
-          missing=0
-          for f in *.js *.html *.css; do
-            [ -e "$f" ] || continue
-            if [ ! -f "www/$f" ]; then
-              echo "::error::файл $f не попал в www"
-              missing=1
-            fi
-          done
-          if [ "$missing" -ne 0 ]; then
-            exit 1
-          fi
-
-          # 2. Каждый относительный импорт внутри www должен разрешаться
-          node - <<'NODE'
+      # Проверки вынесены в Node: отсутствие совпадения — не падение процесса,
+      # а нормальный отчёт с ::error. Никаких grep|sed под set -euo pipefail.
+      - name: Validate web bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          node <<'NODE'
           const fs = require('fs');
           const path = require('path');
 
           const root = 'www';
-          const entries = fs.readdirSync(root).filter((name) => name.endsWith('.js'));
-          const pattern = /(?:from|import)\s*\(?\s*['"](\.[^'"]+)['"]/g;
-          let broken = 0;
+          const problems = [];
+          const notes = [];
 
-          for (const file of entries) {
-            const source = fs.readFileSync(path.join(root, file), 'utf8');
+          if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) {
+            console.log('::error::каталог www не создан');
+            process.exit(1);
+          }
+
+          /* ---------- 1. Все .js/.html/.css из корня обязаны быть в www ---------- */
+          const rootFiles = fs.readdirSync('.').filter((name) => {
+            if (!fs.statSync(name).isFile()) return false;
+            return /\.(m?js|cjs|html|css)$/i.test(name);
+          });
+
+          for (const name of rootFiles) {
+            if (!fs.existsSync(path.join(root, name))) {
+              problems.push(`файл ${name} не попал в www`);
+            }
+          }
+          notes.push(`корневых веб-файлов проверено: ${rootFiles.length}`);
+
+          /* ---------- 2. Все относительные импорты должны разрешаться ---------- */
+          const sources = fs.readdirSync(root)
+            .filter((name) => name.endsWith('.js'))
+            .map((name) => ({ name, code: fs.readFileSync(path.join(root, name), 'utf8') }));
+
+          const inline = path.join(root, 'index.html');
+          if (fs.existsSync(inline)) {
+            sources.push({ name: 'index.html (inline)', code: fs.readFileSync(inline, 'utf8') });
+          }
+
+          const importRe = /(?:from\s*|import\s*\(\s*|import\s+)['"](\.[^'"]+)['"]/g;
+          let importCount = 0;
+
+          for (const { name, code } of sources) {
+            const re = new RegExp(importRe.source, 'g');
             let match;
-            while ((match = pattern.exec(source)) !== null) {
+            while ((match = re.exec(code)) !== null) {
+              importCount += 1;
               const target = path.normalize(path.join(root, match[1]));
               if (!fs.existsSync(target)) {
-                console.log('::error file=' + file + '::не найден импорт ' + match[1]);
-                broken = 1;
+                problems.push(`${name}: не найден импорт ${match[1]}`);
+              }
+            }
+          }
+          notes.push(`относительных импортов проверено: ${importCount}`);
+
+          /* ---------- 3. Точка входа из index.html должна существовать ---------- */
+          if (!fs.existsSync(inline)) {
+            problems.push('index.html отсутствует в www');
+          } else {
+            const html = fs.readFileSync(inline, 'utf8');
+            const entries = new Set();
+
+            for (const m of html.matchAll(/(?:src|href)\s*=\s*["']([^"']+\.(?:m?js|css))["']/gi)) {
+              entries.add(m[1]);
+            }
+            for (const m of html.matchAll(/import\s*\(\s*["']([^"']+)["']\s*\)/g)) {
+              entries.add(m[1]);
+            }
+            for (const m of html.matchAll(/^\s*import\s+["']([^"']+)["']/gm)) {
+              entries.add(m[1]);
+            }
+
+            const local = [...entries].filter((value) => !/^(https?:)?\/\//i.test(value) && !value.startsWith('data:'));
+            const scripts = local.filter((value) => /\.(m?js)$/i.test(value));
+
+            if (!scripts.length) {
+              problems.push('index.html не подключает ни одного .js — приложению нечего запускать');
+            }
+
+            for (const entry of local) {
+              const clean = entry.replace(/^\.?\//, '');
+              const target = path.normalize(path.join(root, clean));
+              if (!fs.existsSync(target)) {
+                problems.push(`index.html ссылается на отсутствующий ${entry}`);
+              } else {
+                notes.push(`точка входа ${entry} — на месте`);
               }
             }
           }
 
-          if (broken) {
-            console.error('Обнаружены неразрешённые импорты — сборка остановлена.');
+          /* ---------- отчёт ---------- */
+          for (const note of notes) console.log(note);
+
+          if (problems.length) {
+            for (const problem of problems) console.log(`::error::${problem}`);
             process.exit(1);
           }
-          console.log('Модулей проверено: ' + entries.length + ' — все импорты разрешаются.');
-          NODE
 
-          # 3. Точка входа должна ссылаться на существующий модуль
-          if [ -f www/index.html ]; then
-            entry=$(grep -oE 'src="[^"]+\.js"' www/index.html | head -n 1 | sed -E 's/src="([^"]+)"/\1/')
-            if [ -n "${entry}" ]; then
-              if [ ! -f "www/${entry}" ]; then
-                echo "::error::index.html ссылается на отсутствующий ${entry}"
-                exit 1
-              fi
-              echo "Точка входа: ${entry} — на месте"
-            fi
-          else
-            echo "::error::index.html отсутствует в www"
-            exit 1
-          fi
+          console.log('Проверка бандла пройдена.');
+          NODE
 
       - name: Add or sync Android platform
         shell: bash

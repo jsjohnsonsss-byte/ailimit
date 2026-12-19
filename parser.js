@@ -1,8 +1,7 @@
 /* =========================================================================
- * parser.js — разбор ответов нейросети и Diff Guard для AILimit
- *  • строгие XML-теги верхнего уровня, устойчивые к кавычкам и обрывам
- *  • генератор осмысленного сообщения коммита из <summary>
- *  • адаптивный Diff Guard по пресету строгости проекта
+ * parser.js — разбор ответов нейросети, склейка хвостов, Diff Guard
+ *  • при finish_reason === 'length' закрытые файлы сохраняются,
+ *    недописанный помечается truncated и догенерируется отдельно
  * ========================================================================= */
 
 export const PARSER_TAGS = Object.freeze(['plan', 'summary', 'architecture', 'devlog', 'file']);
@@ -20,7 +19,7 @@ const TAG_RE = /<\s*(\/?)\s*(plan|summary|architecture|devlog|file)\b((?:[^>"']|
 /* ------------------------------------------------------------ утилиты */
 
 export function sanitizePath(value) {
-  let path = String(value || '')
+  const path = String(value || '')
     .trim()
     .replace(/^["'`]+|["'`]+$/g, '')
     .replace(/\\/g, '/')
@@ -45,6 +44,15 @@ export function stripMarkdown(text) {
     .trim();
 }
 
+export function cleanTail(text) {
+  let tail = String(text || '').trim();
+  tail = tail.replace(/^```[^\n]*\n?/, '');
+  tail = tail.replace(/\n?```\s*$/, '');
+  tail = tail.replace(/<\s*\/?\s*file\b[^>]*>/gi, '');
+  tail = tail.replace(/<\s*\/?\s*(plan|summary|architecture|devlog)\b[^>]*>/gi, '');
+  return tail.replace(/^\s*\n/, '');
+}
+
 function parseAttributes(raw = '') {
   const attrs = {};
   const re = /([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g;
@@ -67,7 +75,7 @@ function detectPathHint(body) {
   return match ? sanitizePath(match[1]) : '';
 }
 
-function finalizeFile(attrs, rawBody, truncated = false) {
+function finalizeFile(attrs, rawBody, flags = {}) {
   const path = sanitizePath(attrs.path || attrs.file || attrs.name || attrs.filename || '') || detectPathHint(rawBody);
   if (!path) return null;
 
@@ -85,7 +93,10 @@ function finalizeFile(attrs, rawBody, truncated = false) {
     path,
     content: body.replace(/\s+$/, ''),
     language: normalizeLang(language, path),
-    incomplete: Boolean(truncated) || openFence,
+    incomplete: Boolean(flags.truncated) || openFence,
+    truncated: Boolean(flags.truncated),
+    recovered: Boolean(flags.recovered),
+    lines: body ? body.split('\n').length : 0,
   };
 }
 
@@ -102,6 +113,9 @@ function extractFencedFiles(text, out) {
       content: match[2].replace(/\s+$/, ''),
       language: normalizeLang(info.split(/\s+/)[0], path),
       incomplete: false,
+      truncated: false,
+      recovered: false,
+      lines: match[2].split('\n').length,
     });
   }
   if (out.files.length) out.warnings.push(`Файлы извлечены из markdown-блоков: ${out.files.length}`);
@@ -109,11 +123,13 @@ function extractFencedFiles(text, out) {
 
 /* ------------------------------------------------------------ парсинг */
 
-export function parseAiResponse(raw) {
+export function parseAiResponse(raw, { finishReason = '' } = {}) {
   const text = String(raw ?? '').replace(/\r\n?/g, '\n').trim();
   const out = {
     plan: '', summary: '', architecture: '', devlog: '',
-    files: [], raw: text, truncated: false, order: [], warnings: [], plain: false, trailing: '',
+    files: [], closedFiles: [], truncatedFile: null,
+    raw: text, truncated: false, limitReached: finishReason === 'length',
+    order: [], warnings: [], plain: false, trailing: '',
   };
   if (!text) {
     out.warnings.push('Пустой ответ модели');
@@ -129,17 +145,23 @@ export function parseAiResponse(raw) {
     if (!current) return;
     const body = current.parts.join('');
     if (current.name === 'file') {
-      const file = finalizeFile(current.attrs, body, truncated);
-      if (file) out.files.push(file);
-      else out.warnings.push('Тег <file> без атрибута path — пропущен');
+      const file = finalizeFile(current.attrs, body, { truncated, recovered: Boolean(closedBy) });
+      if (file) {
+        out.files.push(file);
+        if (truncated) {
+          out.truncatedFile = file;
+          out.truncated = true;
+          out.warnings.push(`Файл ${file.path} оборван — сохранён частично`);
+        } else {
+          out.closedFiles.push(file);
+          if (closedBy) out.warnings.push(`Тег <file> не закрыт перед <${closedBy}> — файл принят как полный`);
+        }
+      } else {
+        out.warnings.push('Тег <file> без атрибута path — пропущен');
+      }
     } else {
       chunks[current.name].push(body.trim());
-    }
-    if (truncated) {
-      out.truncated = true;
-      if (current.name === 'file') out.warnings.push('Тег <file> оборван — файл помечен неполным');
-    } else if (closedBy) {
-      out.warnings.push(`Тег <${current.name}> не был закрыт перед <${closedBy}>`);
+      if (truncated) out.warnings.push(`Тег <${current.name}> оборван`);
     }
     current = null;
   };
@@ -186,6 +208,7 @@ export function parseAiResponse(raw) {
     out.summary = text;
     out.warnings.push('Теги не найдены — ответ принят как свободный текст');
     extractFencedFiles(text, out);
+    out.closedFiles = out.files.slice();
   }
 
   const unique = new Map();
@@ -193,9 +216,31 @@ export function parseAiResponse(raw) {
     if (file && file.path) unique.set(file.path, file);
   });
   out.files = [...unique.values()];
+  out.closedFiles = out.files.filter((file) => !file.truncated);
+  if (out.truncatedFile) out.truncatedFile = unique.get(out.truncatedFile.path) || out.truncatedFile;
 
   if (!out.summary && !out.plan && !out.files.length && out.trailing) out.summary = out.trailing;
+  if (out.limitReached) out.truncated = true;
   return out;
+}
+
+export function needsTail(parsed) {
+  return Boolean(parsed && parsed.truncatedFile && parsed.truncatedFile.path);
+}
+
+export function mergeTail(file, tail) {
+  if (!file) return null;
+  const extra = cleanTail(tail);
+  if (!extra) return file;
+  const base = String(file.content || '');
+  const glue = base.endsWith('\n') || extra.startsWith('\n') ? '' : '\n';
+  return {
+    ...file,
+    content: `${base}${glue}${extra}`,
+    truncated: false,
+    incomplete: false,
+    lines: `${base}${glue}${extra}`.split('\n').length,
+  };
 }
 
 /* ------------------------------------------------------------ коммит */
@@ -313,11 +358,7 @@ export function diffStats(before = '', after = '') {
   const deletionPercent = previousLines === 0 ? 0 : Math.round((removed / previousLines) * 1000) / 10;
 
   return {
-    previousLines,
-    nextLines,
-    removed,
-    added,
-    deletionPercent,
+    previousLines, nextLines, removed, added, deletionPercent,
     bytesBefore: byteLength(before),
     bytesAfter: byteLength(after),
     delta: nextLines - previousLines,
@@ -396,7 +437,7 @@ export function evaluateChanges({ files = [], previous = {}, preset = 'standard'
       before: typeof before === 'string' ? before : '',
       after: file?.content || '',
       preset,
-      truncated: Boolean(file?.incomplete || file?.truncated),
+      truncated: Boolean(file?.truncated || file?.incomplete),
       isNew: typeof before !== 'string',
     });
   });

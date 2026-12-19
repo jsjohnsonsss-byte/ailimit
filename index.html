@@ -28,7 +28,7 @@
       }
 
       function draw(kind, message, where) {
-        if (shown >= 3) return;
+        if (shown >= 4) return;
         shown += 1;
         var host = document.body || document.documentElement;
         var box = document.createElement('div');
@@ -50,9 +50,9 @@
         head.appendChild(title);
         head.appendChild(close);
         var body = document.createElement('p');
-        body.style.cssText = 'margin:6px 0 0;white-space:pre-wrap;word-break:break-word;max-height:38vh;overflow:auto;'
-          + 'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;';
-        body.textContent = String(message || '') + (where ? '\n' + where : '');
+        body.style.cssText = 'margin:6px 0 0;white-space:pre-wrap;word-break:break-word;max-height:44vh;overflow:auto;'
+          + 'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;';
+        body.textContent = String(message || '') + (where ? '\n\n' + where : '');
         box.appendChild(head);
         box.appendChild(body);
         host.appendChild(box);
@@ -79,9 +79,8 @@
           if (!window.__ailimitReady) {
             draw(
               'AILimit: app.js не запустился',
-              'Модуль app.js не выполнился — почти всегда это ошибка импорта ES-модуля (несуществующее имя экспорта) или синтаксическая ошибка. '
-                + 'Подключите телефон по chrome://inspect и посмотрите первую красную строку в консоли.',
-              '',
+              'Модуль app.js не выполнился за 5 секунд.',
+              'Смотрите текст ошибки выше — там указаны файл и строка.',
             );
           }
         }, 5000);
@@ -256,7 +255,7 @@
 
   <div class="drawer-foot">
     <span id="drawer-project-label">проект не выбран</span>
-    <span class="drawer-ver">v1.1.1</span>
+    <span class="drawer-ver">v1.1.2</span>
   </div>
 </aside>
 
@@ -295,6 +294,30 @@
   <p style="color:#E6EAF2;padding:16px">Для работы AILimit нужен включённый JavaScript.</p>
 </noscript>
 
-<script type="module" src="app.js"></script>
+<script type="module">
+  (async function () {
+    try {
+      await import('./app.js');
+    } catch (error) {
+      var name = error && error.name ? error.name : 'Error';
+      var message = error && error.message ? error.message : String(error);
+      var stack = error && error.stack ? String(error.stack) : '(stack недоступен)';
+      var text = name + ': ' + message;
+      if (typeof window.__ailimitBanner === 'function') {
+        window.__ailimitBanner('AILimit: модуль app.js не загрузился', text, stack);
+      } else {
+        var host = document.body || document.documentElement;
+        var box = document.createElement('pre');
+        box.style.cssText = 'position:fixed;left:8px;right:8px;top:8px;z-index:9999;margin:0;padding:10px 12px;'
+          + 'border-radius:12px;border:1px solid rgba(239,68,68,.65);background:#1B0F12;color:#FFD7D7;'
+          + 'font:11px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;'
+          + 'word-break:break-word;max-height:60vh;overflow:auto;';
+        box.textContent = 'AILimit: модуль app.js не загрузился\n\n' + text + '\n\n' + stack;
+        host.appendChild(box);
+      }
+      if (window.console && console.error) console.error('[AILimit] import app.js', error);
+    }
+  })();
+</script>
 </body>
 </html>
